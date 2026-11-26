@@ -1,5 +1,5 @@
 // node --test src/ahp/elicitation.test.ts
-import type { ElicitationSchema } from "@agentclientprotocol/sdk";
+import type { ElicitationSchema } from "@agentclientprotocol/sdk/unstable";
 import {
   ChatInputAnswerState,
   ChatInputAnswerValueKind,

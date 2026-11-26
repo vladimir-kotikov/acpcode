@@ -1,5 +1,5 @@
 // node --test src/ahp/configOptions.test.ts
-import type { SessionConfigOption } from "@agentclientprotocol/sdk";
+import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {

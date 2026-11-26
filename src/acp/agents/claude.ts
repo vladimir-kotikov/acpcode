@@ -1,5 +1,5 @@
 // Claude Code, through claude-agent-acp.
-import type { SessionUpdate } from "@agentclientprotocol/sdk";
+import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";

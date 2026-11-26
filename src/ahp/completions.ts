@@ -2,7 +2,7 @@
 // commands, `@` / `#` for files in the session's working directory. The
 // shapes follow what VS Code's own agent hosts return, which its chat input
 // renders (command `_meta`, `document` resources).
-import type { AvailableCommand } from "@agentclientprotocol/sdk";
+import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import {
   MessageAttachmentKind,
   type CompletionItem,

@@ -6,7 +6,7 @@
 // earlier item is folded into a collapsible "Completed N steps in Ys"
 // wrapper. Browser-side only — no vscode (extension host) imports.
 
-import type { UsageUpdate } from "@agentclientprotocol/sdk";
+import type { UsageUpdate } from "@agentclientprotocol/sdk/unstable";
 import { html } from "htm/preact";
 import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";

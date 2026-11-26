@@ -1,5 +1,5 @@
 // node --test src/ahp/rowStatus.test.ts
-import type { SessionInfo } from "@agentclientprotocol/sdk";
+import type { SessionInfo } from "@agentclientprotocol/sdk/unstable";
 import { SessionStatus } from "@microsoft/agent-host-protocol";
 import assert from "node:assert/strict";
 import { test } from "node:test";

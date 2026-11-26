@@ -3,7 +3,7 @@ import {
   SessionConfigOption,
   SessionConfigSelectGroup,
   SessionConfigSelectOption,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { html } from "htm/preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Attachment } from "../../shared/sessionViewProtocol.ts";

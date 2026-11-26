@@ -1,4 +1,7 @@
-import type { ToolCallContent, ToolKind } from "@agentclientprotocol/sdk";
+import type {
+  ToolCallContent,
+  ToolKind,
+} from "@agentclientprotocol/sdk/unstable";
 import { html } from "htm/preact";
 import { match } from "ts-pattern";
 import { buildDiffText } from "../diffText.ts";

@@ -11,7 +11,7 @@ import {
   type StopReason,
   type ToolCallUpdate,
   type UsageUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   type Attachment,
   type SessionViewMeta,

@@ -1,4 +1,4 @@
-import type { SessionUpdate } from "@agentclientprotocol/sdk";
+import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import * as crypto from "node:crypto";
 import { match } from "ts-pattern";
 import * as vscode from "vscode";

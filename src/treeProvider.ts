@@ -1,4 +1,4 @@
-import type { SessionInfo } from "@agentclientprotocol/sdk";
+import type { SessionInfo } from "@agentclientprotocol/sdk/unstable";
 import * as path from "node:path";
 import { match } from "ts-pattern";
 import * as vscode from "vscode";

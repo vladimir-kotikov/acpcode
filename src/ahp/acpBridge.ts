@@ -8,7 +8,7 @@ import type {
   ToolCallUpdate,
   ToolKind,
   Usage,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   ActionType,
   AhpErrorCodes,
@@ -420,6 +420,16 @@ function turnUsage(usage: Usage): UsageInfo {
       : {}),
   };
 }
+
+/** A chat's oldest pending message of a kind. Both kinds share
+ *  `queuedMessages`; `steeringMessage` only mirrors the newest steering one. */
+const oldestPending = (
+  chat: ChatState | undefined,
+  kind: PendingMessageKind,
+): PendingMessage | undefined =>
+  chat?.queuedMessages?.find(
+    message => (message.kind ?? PendingMessageKind.Queued) === kind,
+  );
 
 /** VS Code-side attachments → the shape `AgentClient.prompt()` already
  *  knows how to turn into ACP content blocks. */
@@ -2485,7 +2495,9 @@ export class AcpAgentHost implements Disposable {
       return;
     }
     const chat = this.server.stateOf(binding.chatUri) as ChatState | undefined;
-    const next = chat?.steeringMessage ?? chat?.queuedMessages?.[0];
+    const next =
+      oldestPending(chat, PendingMessageKind.Steering) ??
+      oldestPending(chat, PendingMessageKind.Queued);
     if (!next) {
       return;
     }
@@ -2506,9 +2518,10 @@ export class AcpAgentHost implements Disposable {
   private steer(binding: Binding): void {
     const run = binding.run;
     const client = this.pool.get(binding.agent.name);
-    const pending = (
-      this.server.stateOf(binding.chatUri) as ChatState | undefined
-    )?.steeringMessage;
+    const pending = oldestPending(
+      this.server.stateOf(binding.chatUri) as ChatState | undefined,
+      PendingMessageKind.Steering,
+    );
     if (
       !run?.prompting ||
       run.returned ||
@@ -2548,14 +2561,15 @@ export class AcpAgentHost implements Disposable {
       )
       .finally(() => {
         binding.steering = false;
-        const latest = (
-          this.server.stateOf(binding.chatUri) as ChatState | undefined
-        )?.steeringMessage;
+        const next = oldestPending(
+          this.server.stateOf(binding.chatUri) as ChatState | undefined,
+          PendingMessageKind.Steering,
+        );
         if (binding.drainPending) {
           binding.drainPending = false;
           this.runPending(binding);
-        } else if (binding.run && latest && latest.id !== pending.id) {
-          this.steer(binding); // replaced while this one was on its way
+        } else if (binding.run && next && next.id !== pending.id) {
+          this.steer(binding); // one more set while this one was on its way
         }
       });
   }

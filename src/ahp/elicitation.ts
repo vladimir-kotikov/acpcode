@@ -4,7 +4,7 @@
 import type {
   CreateElicitationResponse,
   ElicitationContentValue,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   ChatInputAnswerState,
   ChatInputAnswerValueKind,

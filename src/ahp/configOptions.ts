@@ -4,7 +4,7 @@
 import type {
   SessionConfigOption,
   SessionConfigSelectOption,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import type { AgentConfig } from "../acp/agents/config.ts";
 import { KINDS } from "../acp/agents/kinds.ts";
 import type {

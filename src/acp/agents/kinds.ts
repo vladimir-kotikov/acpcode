@@ -1,4 +1,7 @@
-import type { AvailableCommand, SessionUpdate } from "@agentclientprotocol/sdk";
+import type {
+  AvailableCommand,
+  SessionUpdate,
+} from "@agentclientprotocol/sdk/unstable";
 import type { Form, FormRequest } from "../forms.ts";
 import { claude } from "./claude.ts";
 import { codex } from "./codex.ts";

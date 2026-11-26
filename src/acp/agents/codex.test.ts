@@ -1,5 +1,5 @@
 // node --test src/acp/agents/codex.test.ts
-import type { ElicitationSchema } from "@agentclientprotocol/sdk";
+import type { ElicitationSchema } from "@agentclientprotocol/sdk/unstable";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeCodex } from "../fakeClaude.test-util.ts";

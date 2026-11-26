@@ -1,7 +1,10 @@
 // What an agent tells about a tool call beyond ACP's fields, each agent its
 // own way; its kind moves it to `_meta.acpcode` as it arrives (see
 // `AgentKind.mapUpdate`).
-import type { SessionUpdate, ToolCallUpdate } from "@agentclientprotocol/sdk";
+import type {
+  SessionUpdate,
+  ToolCallUpdate,
+} from "@agentclientprotocol/sdk/unstable";
 
 export interface ToolMeta {
   /** The agent's own name for the tool (e.g. "Bash"), where ACP only has a

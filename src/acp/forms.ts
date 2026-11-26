@@ -1,7 +1,7 @@
 // An agent's form (ACP elicitation) in terms every agent shares. Each agent
 // kind makes one from ACP's request (`AgentKind.formOf`), so a frontend
 // asking it never needs to know which agent sent it.
-import type { ElicitationSchema } from "@agentclientprotocol/sdk";
+import type { ElicitationSchema } from "@agentclientprotocol/sdk/unstable";
 
 /** A requested schema's property, any of ACP's kinds. */
 export interface Property {

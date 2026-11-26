@@ -4,7 +4,7 @@ import type {
   SessionInfo,
   SessionUpdate,
   ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   ActionType,
   AhpErrorCodes,
@@ -1163,7 +1163,10 @@ test("a steering message the agent takes completes the turn and answers a new on
   );
   assert.equal(turns[0].responseParts.length, 0);
   assert.equal(turns[1].responseParts.length, 1);
-  assert.equal(t.state().steeringMessage, undefined);
+  assert.equal(
+    t.state().queuedMessages?.find(m => m.kind === PendingMessageKind.Steering),
+    undefined,
+  );
   assert.equal(t.state().activeTurn, undefined);
 });
 
@@ -1176,7 +1179,81 @@ test("a steering message an agent can't take runs as the next turn", async () =>
   await settle();
 
   assert.deepEqual(t.prompted(), ["first", "also this"]);
-  assert.equal(t.state().steeringMessage, undefined);
+  assert.equal(
+    t.state().queuedMessages?.find(m => m.kind === PendingMessageKind.Steering),
+    undefined,
+  );
+});
+
+test("steering messages an agent can't take run as the next turns in the order sent, before queued ones", async () => {
+  const t = await withRunningTurn();
+
+  t.pend(PendingMessageKind.Queued, "q1", "queued");
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  t.pend(PendingMessageKind.Steering, "s2", "and that");
+  await settle();
+  t.endPrompt();
+  await settle();
+  t.endPrompt();
+  await settle();
+  t.endPrompt();
+  await settle();
+
+  assert.deepEqual(t.prompted(), ["first", "also this", "and that", "queued"]);
+  assert.equal(t.state().queuedMessages, undefined);
+});
+
+test("a queued message switched to steering is steered once, not also run from the queue", async () => {
+  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+
+  t.pend(PendingMessageKind.Queued, "q1", "also this");
+  t.pend(PendingMessageKind.Steering, "q1", "also this");
+  await settle();
+  t.endPrompt();
+  await settle();
+
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "steer").map(c => c.args[1]),
+    ["also this"],
+  );
+  assert.deepEqual(t.prompted(), ["first"]);
+  assert.deepEqual(
+    t.state().turns.map(turn => turn.message.text),
+    ["first", "also this"],
+  );
+  assert.equal(t.state().queuedMessages, undefined);
+});
+
+test("a second steering message is sent once the agent took the first", async () => {
+  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+  t.askPermission({
+    sessionId: "draft",
+    requestId: "perm-1",
+    toolCall: { toolCallId: "tc1", title: "Run tests" },
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  });
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  t.pend(PendingMessageKind.Steering, "s2", "and that");
+  await settle();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "tc1",
+    status: "completed",
+  });
+  await settle();
+  t.endPrompt();
+  await settle();
+
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "steer").map(c => c.args[1]),
+    ["also this", "and that"],
+  );
+  assert.deepEqual(
+    t.state().turns.map(turn => turn.message.text),
+    ["first", "also this", "and that"],
+  );
+  assert.equal(t.state().queuedMessages, undefined);
 });
 
 test("a steering message taken during a tool call waits for it to finish", async () => {
@@ -1237,7 +1314,10 @@ test("a cancelled turn doesn't run the queue when its steering message is back",
   await settle();
 
   assert.deepEqual(t.prompted(), ["first"]);
-  assert.equal(t.state().steeringMessage, undefined);
+  assert.equal(
+    t.state().queuedMessages?.find(m => m.kind === PendingMessageKind.Steering),
+    undefined,
+  );
   assert.equal(t.state().queuedMessages?.length, 1);
 });
 

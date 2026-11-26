@@ -1,5 +1,5 @@
 // node --test src/acp/agentClient.test.ts
-import type { ToolCallUpdate } from "@agentclientprotocol/sdk";
+import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable";
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import type { Attachment } from "../shared/sessionViewProtocol.ts";

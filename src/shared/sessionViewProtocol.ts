@@ -7,7 +7,7 @@ import type {
   SessionUpdate,
   StopReason,
   ToolCallUpdate,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 
 /** What to tell the user when a turn stopped short; a normal end or a
  *  cancel needs no word. */
