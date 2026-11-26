@@ -152,6 +152,48 @@ export function resolveConfig(
   return undefined;
 }
 
+interface ReasoningEfforts {
+  values: string[];
+  recommended?: string;
+}
+
+/** The effort levels a bridge lists for one model entry of the `model`
+ *  option, at `_meta.jetbrains.air.reasoningEfforts` (sent to AIR clients). */
+function reasoningEfforts(
+  entry: SessionConfigSelectOption,
+): ReasoningEfforts | undefined {
+  const jetbrains = entry._meta?.jetbrains as
+    { air?: { reasoningEfforts?: ReasoningEfforts } } | undefined;
+  const efforts = jetbrains?.air?.reasoningEfforts;
+  return Array.isArray(efforts?.values) ? efforts : undefined;
+}
+
+/** The effort picker for a model with these levels. The session's option
+ *  only lists the current model's levels; rows that aren't levels at all
+ *  (Claude's "Default") are kept for every model. */
+function effortFor(
+  effort: SessionConfigOption,
+  { values, recommended }: ReasoningEfforts,
+  levels: Set<string>,
+): SessionConfigPropertySchema {
+  const known = choices(effort);
+  const rows = [
+    ...known.filter(v => !levels.has(v.value)),
+    ...values.map(
+      value => known.find(v => v.value === value) ?? { value, name: value },
+    ),
+  ];
+  const current = rows.some(v => v.value === effort.currentValue)
+    ? effort.currentValue
+    : (recommended ?? rows[0]?.value);
+  return property({
+    ...effort,
+    type: "select",
+    currentValue: current as string,
+    options: rows,
+  });
+}
+
 /** The agent's models, or undefined when it doesn't offer a choice. */
 export function modelsOf(
   options: SessionConfigOption[],
@@ -160,15 +202,30 @@ export function modelsOf(
   const model = options.find(isModel);
   const values = model ? choices(model) : [];
   const effort = options.find(isModelConfig);
-  // ponytail: ACP options are per session, not per model, so every model
-  // gets the same effort levels even where one doesn't support them (e.g.
-  // haiku); the agent rejects or ignores those values.
-  const configSchema: ConfigSchema | undefined = effort
-    ? { type: "object", properties: { [EFFORT_KEY]: property(effort) } }
-    : undefined;
-  return values.length
-    ? values.map(v => ({ id: v.value, provider, name: v.name, configSchema }))
-    : undefined;
+  const schema = (property: SessionConfigPropertySchema): ConfigSchema => ({
+    type: "object",
+    properties: { [EFFORT_KEY]: property },
+  });
+  const perModel = values.map(reasoningEfforts);
+  if (!effort || perModel.every(efforts => !efforts)) {
+    // ponytail: without per-model levels (older bridges), every model gets
+    // the session's levels even where one doesn't support them; the agent
+    // rejects or ignores those values.
+    const configSchema = effort ? schema(property(effort)) : undefined;
+    return values.length
+      ? values.map(v => ({ id: v.value, provider, name: v.name, configSchema }))
+      : undefined;
+  }
+  const levels = new Set(perModel.flatMap(efforts => efforts?.values ?? []));
+  return values.map((v, i) => {
+    const efforts = perModel[i];
+    return {
+      id: v.value,
+      provider,
+      name: v.name,
+      configSchema: efforts && schema(effortFor(effort, efforts, levels)),
+    };
+  });
 }
 
 /** The ACP option and value a `ModelSelection.config` entry stands for. */

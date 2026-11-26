@@ -151,3 +151,51 @@ test("the model option becomes the model list, effort its config", () => {
   assert.ok(accepts(options[3], true));
   assert.ok(!accepts(options[3], "on"));
 });
+
+test("each model gets the effort levels its bridge lists for it, keeping rows that aren't levels", () => {
+  const efforts = (values: string[], recommended?: string) => ({
+    jetbrains: { air: { reasoningEfforts: { values, recommended } } },
+  });
+  const perModel: SessionConfigOption[] = [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "sonnet",
+      options: [
+        { value: "opus", name: "Opus", _meta: efforts(["low", "high", "max"]) },
+        {
+          value: "sonnet",
+          name: "Sonnet",
+          _meta: efforts(["low", "medium", "high"], "medium"),
+        },
+        { value: "haiku", name: "Haiku" },
+      ],
+    },
+    {
+      id: "effort",
+      name: "Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: "medium",
+      options: [
+        { value: "default", name: "Default" },
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+
+  const [opus, sonnet, haiku] = modelsOf(perModel, "acp-claude")!;
+
+  const effort = (model: typeof opus) =>
+    model.configSchema?.properties.thinkingLevel;
+  assert.deepEqual(effort(opus)?.enum, ["default", "low", "high", "max"]);
+  assert.deepEqual(effort(opus)?.enumLabels, ["Default", "Low", "High", "max"]);
+  assert.equal(effort(opus)?.default, "default"); // no medium, none recommended
+  assert.deepEqual(effort(sonnet)?.enum, ["default", "low", "medium", "high"]);
+  assert.equal(effort(sonnet)?.default, "medium");
+  assert.equal(haiku.configSchema, undefined);
+});
