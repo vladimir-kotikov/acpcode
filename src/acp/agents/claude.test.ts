@@ -61,20 +61,56 @@ test("a shell call keeps Claude's tool name, and its description is its intentio
     rawInput: { command: "git status", command_description: "Show changes" },
   });
 
-  assert.deepEqual(metaOf(call), {
-    toolName: "Bash",
-    intention: "Run the tests",
+  assert.equal(metaOf(call)?.toolName, "Bash");
+  assert.equal(metaOf(call)?.intention, "Run the tests");
+  assert.equal(metaOf(renamed)?.toolName, undefined);
+  assert.equal(metaOf(renamed)?.intention, "Show changes");
+});
+
+test("a subagent's hand-back carries its report", () => {
+  const handback = claude.mapUpdate!({
+    sessionUpdate: "tool_call",
+    toolCallId: "h1",
+    title: "SubagentHandback",
+    rawInput: { message: "Found it in a.ts" },
+    _meta: { claudeCode: { toolName: "SubagentHandback" } },
   });
-  assert.deepEqual(metaOf(renamed), {
-    toolName: undefined,
-    intention: "Show changes",
+  // Its result comes unnamed.
+  const done = claude.mapUpdate!({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "h1",
+    status: "completed",
   });
+
+  assert.deepEqual(metaOf(handback)?.handback, { report: "Found it in a.ts" });
+  assert.deepEqual(metaOf(done)?.handback, { report: undefined });
+});
+
+test("a call's name is forgotten once it's done", () => {
+  claude.mapUpdate!({
+    sessionUpdate: "tool_call",
+    toolCallId: "x1",
+    title: "Read a.ts",
+    _meta: { claudeCode: { toolName: "Read" } },
+  });
+  const failed = claude.mapUpdate!({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "x1",
+    status: "failed",
+  });
+  const after = claude.mapUpdate!({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "x1",
+  });
+
+  assert.equal(metaOf(failed)?.toolName, "Read");
+  assert.equal(metaOf(after)?.toolName, undefined);
 });
 
 test("a command's output loses its Markdown fence", () => {
   const output = claude.mapUpdate!({
     sessionUpdate: "tool_call_update",
-    toolCallId: "b1",
+    toolCallId: "o1",
     content: [
       {
         type: "content",

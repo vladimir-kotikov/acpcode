@@ -10,15 +10,38 @@ export interface ToolMeta {
   /** What the call is for, in a few words (e.g. "Run the tests"), where its
    *  title may be the command line. */
   intention?: string;
+  /** The call runs a subagent, given `prompt` as its task. */
+  subagent?: { prompt?: string };
+  /** The call is a subagent's last: it hands its `report` back to the call
+   *  that runs it. The report may come in a later update. */
+  handback?: { report?: string };
+  /** The subagent call whose subagent made this call, or wrote this text
+   *  (on a message or thought chunk). */
+  parentToolCallId?: string;
 }
 
-export const toolMetaOf = (call: ToolCallUpdate): ToolMeta => {
+/** `value` if it's a non-empty string. */
+export const text = (value: unknown): string | undefined =>
+  typeof value === "string" && value ? value : undefined;
+
+export const toolMetaOf = (call: Pick<ToolCallUpdate, "_meta">): ToolMeta => {
   const meta = call._meta?.acpcode as Record<string, unknown> | undefined;
-  const text = (value: unknown) =>
-    typeof value === "string" && value ? value : undefined;
+  const subagent = meta?.subagent as Record<string, unknown> | undefined;
+  const handback = meta?.handback as Record<string, unknown> | undefined;
   return {
     toolName: text(meta?.toolName),
     intention: text(meta?.intention),
+    subagent:
+      subagent && typeof subagent === "object"
+        ? {
+            prompt: text(subagent.prompt),
+          }
+        : undefined,
+    handback:
+      handback && typeof handback === "object"
+        ? { report: text(handback.report) }
+        : undefined,
+    parentToolCallId: text(meta?.parentToolCallId),
   };
 };
 

@@ -5,6 +5,7 @@ import {
   PROTOCOL_VERSION,
   RequestError,
   type AgentCapabilities,
+  type AnyMessage,
   type AvailableCommand,
   type ClientContext,
   type ContentBlock,
@@ -38,7 +39,7 @@ import type { AgentConfig } from "./agents/config.ts";
 import { KINDS, type AgentKind } from "./agents/kinds.ts";
 import { agentProcessEnv, bridgeEntryPoint } from "./bridges.ts";
 import { plainForm, type Form } from "./forms.ts";
-import type { ToolMeta } from "./toolMeta.ts";
+import { text, type ToolMeta } from "./toolMeta.ts";
 
 /** Pulls the AIR extension's session-failure title out of a response's
  *  `_meta`, but only when `severity` is "error" — see `prompt()`'s doc
@@ -128,6 +129,104 @@ function compactionAsToolCall(
 }
 
 type Compaction = { summary: string; error?: string };
+
+/** The updates of a subagent's session that `foldSubagent` keeps. */
+const SUBAGENT_WORK = new Set([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+  "plan",
+]);
+
+/** claude-agent-acp runs each subagent in a session of its own (AIR's
+ *  `nativeSubagentSessions`), which we fold back into its root session
+ *  before the SDK, which doesn't know AIR's draft, reads it: its launch,
+ *  `subagent_spawned`, is the call that runs it, with the subagent's session
+ *  id for the call's, and each of its updates and requests names that call as
+ *  its parent, as a subagent's own calls do (see `ToolMeta`). Its end,
+ *  `subagent_state_update`, completes the call. `subagents` maps each
+ *  subagent's session to its root's; `undefined` drops the message. */
+function foldSubagent(
+  message: AnyMessage,
+  subagents: Map<string, string>,
+): AnyMessage | undefined {
+  if (!("method" in message)) {
+    return message;
+  }
+  const params = message.params as
+    { sessionId?: unknown; update?: Record<string, unknown> } | undefined;
+  if (typeof params?.sessionId !== "string") {
+    return message;
+  }
+  const sessionId = params.sessionId;
+  const rootSessionId = subagents.get(sessionId) ?? sessionId;
+  // A subagent's subagent runs from a call of its parent's.
+  const under = (call: Record<string, unknown>, meta: ToolMeta = {}) => {
+    const parent =
+      rootSessionId === sessionId ? {} : { parentToolCallId: sessionId };
+    const _meta = call._meta as Record<string, unknown> | undefined;
+    return {
+      ...call,
+      _meta: {
+        ..._meta,
+        acpcode: { ...(_meta?.acpcode as object), ...meta, ...parent },
+      },
+    };
+  };
+  const folded = (changes: object): AnyMessage => ({
+    ...message,
+    params: { ...params, sessionId: rootSessionId, ...changes },
+  });
+  if (message.method !== methods.client.session.update) {
+    // A permission request's call; a form needs no more.
+    const { toolCall } = params as { toolCall?: Record<string, unknown> };
+    return rootSessionId === sessionId
+      ? message
+      : folded(toolCall ? { toolCall: under(toolCall) } : {});
+  }
+  const update = params.update ?? {};
+  const spawned = text(update.subagentSessionId);
+  if (update.sessionUpdate === "subagent_spawned" && spawned) {
+    subagents.set(spawned, rootSessionId);
+    // A replayed one has only its task.
+    const prompt = text(update.prompt) ?? text(update.task);
+    return folded({
+      update: under(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: spawned,
+          title: text(update.name) ?? "Subagent",
+          kind: "think",
+          status: "in_progress",
+          // VS Code Chat only shows a tool call's output when it has input.
+          rawInput: { prompt },
+        },
+        { toolName: "Agent", subagent: { prompt } },
+      ),
+    });
+  }
+  if (update.sessionUpdate === "subagent_state_update" && spawned) {
+    // Ended for good: AIR's draft sends no more of it.
+    subagents.delete(spawned);
+    return folded({
+      update: under({
+        sessionUpdate: "tool_call_update",
+        toolCallId: spawned,
+        // ponytail: a cancelled or lost subagent shows as failed.
+        status: update.state === "completed" ? "completed" : "failed",
+      }),
+    });
+  }
+  if (rootSessionId === sessionId) {
+    return message;
+  }
+  // Only what it does: its settings, usage and commands aren't its root's,
+  // and a replayed one's task starts its chat already.
+  return SUBAGENT_WORK.has(String(update.sessionUpdate))
+    ? folded({ update: under(update) })
+    : undefined;
+}
 
 export type ConnectionState = {
   state: "connecting" | "connected" | "error";
@@ -224,6 +323,9 @@ export class AgentClient implements Disposable {
   /** See `compactionAsToolCall`. */
   // ponytail: kept for the connection's lifetime, a few KB per compaction.
   private readonly compactions = new Map<string, Compaction>();
+  /** See `foldSubagent`. */
+  // ponytail: kept for the connection's lifetime, an id pair per subagent.
+  private readonly subagents = new Map<string, string>();
   private readonly cwd: string;
   private readonly elicitation: boolean;
   // Advertised via InitializeResponse._meta.steering.supported (the agreed
@@ -326,7 +428,20 @@ export class AgentClient implements Disposable {
 
     const input = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
     const output = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
-    const stream = ndJsonStream(input, output);
+    const raw = ndJsonStream(input, output);
+    const stream = {
+      writable: raw.writable,
+      readable: raw.readable.pipeThrough(
+        new TransformStream<AnyMessage, AnyMessage>({
+          transform: (message, out) => {
+            const folded = foldSubagent(message, this.subagents);
+            if (folded) {
+              out.enqueue(folded);
+            }
+          },
+        }),
+      ),
+    };
 
     const app = createClientApp({ name: "acpcode" })
       .onRequest(methods.client.session.requestPermission, ctx => {
@@ -345,7 +460,7 @@ export class AgentClient implements Disposable {
           this.permissionRequestEmitter.fire({
             requestId,
             sessionId: ctx.params.sessionId,
-            toolCall: ctx.params.toolCall,
+            toolCall: this.mapToolCall(ctx.params.toolCall),
             options: ctx.params.options,
           });
         });
@@ -431,10 +546,13 @@ export class AgentClient implements Disposable {
                 // the bridge offers rename/archive/list-change methods.
                 // loadReplayEnd: a load says when its history has replayed,
                 // ahead of answering (which also waits for Claude to start).
+                // nativeSubagentSessions: each subagent runs in a session of
+                // its own, replayed with its parent's (see `foldSubagent`).
                 capabilities: [
                   "sessionFailure",
                   "sessionIndex",
                   "loadReplayEnd",
+                  "nativeSubagentSessions",
                 ],
               },
             },
@@ -917,6 +1035,21 @@ export class AgentClient implements Disposable {
         update: { sessionUpdate: "user_message_chunk", content, messageId },
       });
     }
+  }
+
+  /** A permission request's tool call in shared terms, as its updates are.
+   *  (Claude's names neither the tool nor the parent call to an AIR client
+   *  like us: the call reported them already.) */
+  private mapToolCall(toolCall: ToolCallUpdate): ToolCallUpdate {
+    const mapped = this.kind?.mapUpdate?.({
+      sessionUpdate: "tool_call_update",
+      ...toolCall,
+    });
+    if (mapped?.sessionUpdate !== "tool_call_update") {
+      return toolCall;
+    }
+    const { sessionUpdate: _, ...call } = mapped;
+    return call;
   }
 
   /** Neither bridge actually lists its reset command (see `AgentKind.resetCommand`)

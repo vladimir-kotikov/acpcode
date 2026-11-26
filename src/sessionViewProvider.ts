@@ -4,6 +4,7 @@ import { match } from "ts-pattern";
 import * as vscode from "vscode";
 import { describeError, type AgentClient } from "./acp/agentClient.ts";
 import type { AgentConnectionPool } from "./acp/agentPool.ts";
+import { toolMetaOf } from "./acp/toolMeta.ts";
 import { getAgent } from "./settings.ts";
 import type {
   Attachment,
@@ -345,6 +346,17 @@ class SessionViewSession implements vscode.Disposable {
       this.subscription = vscode.Disposable.from(
         client.onSessionUpdate(event => {
           if (event.sessionId !== this.current?.sessionId) {
+            return;
+          }
+          // ponytail: a subagent's text and hand-back aren't shown here, its
+          // calls are, flat.
+          const meta = toolMetaOf(event.update);
+          if (
+            meta.handback ||
+            ((event.update.sessionUpdate === "agent_message_chunk" ||
+              event.update.sessionUpdate === "agent_thought_chunk") &&
+              meta.parentToolCallId)
+          ) {
             return;
           }
           this.buffer.push(event.update);

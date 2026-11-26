@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { removeClaudeJob, sessionOwner } from "../claudeJobs.ts";
 import { plainForm, withFreeText } from "../forms.ts";
-import { withToolMeta } from "../toolMeta.ts";
+import { text, type ToolMeta, withToolMeta } from "../toolMeta.ts";
 import type { AgentKind } from "./kinds.ts";
 
 /** The fallback for a compaction the client's compaction mapping never sees:
@@ -46,28 +46,53 @@ function compactSummaryAsToolCall(update: SessionUpdate): SessionUpdate {
 /** A command's output, sent without a terminal, comes fenced as Markdown. */
 const CONSOLE_FENCE = /^```console\n([\s\S]*)\n```$/;
 
+/** The tool a subagent hands its report back with. */
+const HANDBACK_TOOL = "SubagentHandback";
+
+/** The names of the calls still running, by id. To an AIR client like us,
+ *  `_meta.claudeCode` keys come only with their first report: a hand-back's
+ *  end comes unnamed. */
+// ponytail: a call that never ends, e.g. when its bridge dies, stays.
+const toolNames = new Map<string, string>();
+
 /** claude-agent-acp's tool call in shared terms. It names the tool in
  *  `_meta.claudeCode.toolName`, and titles a shell command with its command
  *  line: what it's for is the input's `description`, or `command_description`
- *  (CLI 2.1.295 takes either; the first wins). */
+ *  (CLI 2.1.295 takes either; the first wins). A subagent's calls and text
+ *  come in its own session (see `foldSubagent`). */
 function sharedToolCall(update: SessionUpdate): SessionUpdate {
+  const { toolName: name } =
+    (update._meta?.claudeCode as { toolName?: unknown } | undefined) ?? {};
   if (
     update.sessionUpdate !== "tool_call" &&
     update.sessionUpdate !== "tool_call_update"
   ) {
     return update;
   }
-  const name = (update._meta?.claudeCode as { toolName?: unknown } | undefined)
-    ?.toolName;
   const input = update.rawInput as
-    { description?: unknown; command_description?: unknown } | null | undefined;
+    | {
+        description?: unknown;
+        command_description?: unknown;
+        message?: unknown;
+      }
+    | null
+    | undefined;
+  const toolName = text(name) ?? toolNames.get(update.toolCallId);
+  if (update.status === "completed" || update.status === "failed") {
+    toolNames.delete(update.toolCallId);
+  } else if (toolName) {
+    toolNames.set(update.toolCallId, toolName);
+  }
   const intention =
     typeof input?.description === "string"
-      ? input.description
-      : input?.command_description;
-  const meta = {
-    ...(typeof name === "string" && { toolName: name }),
-    ...(typeof intention === "string" && intention && { intention }),
+      ? text(input.description)
+      : text(input?.command_description);
+  const meta: ToolMeta = {
+    ...(toolName && { toolName }),
+    ...(intention && { intention }),
+    ...(toolName === HANDBACK_TOOL && {
+      handback: { report: text(input?.message) },
+    }),
   };
   const content = update.content?.map(item =>
     item.type === "content" && item.content.type === "text"

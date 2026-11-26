@@ -30,6 +30,7 @@ import {
   type ChatInputAnswer,
   type ChatState,
   type ChatSummary,
+  type ChatToolCallConfirmedAction,
   type CompletionsParams,
   type CompletionsResult,
   type CreateChatParams,
@@ -109,6 +110,11 @@ interface ToolCallTracking {
   described?: boolean;
   /** Its input has a shell command: a terminal tool. */
   command?: boolean;
+  /** It runs a subagent; see `ToolMeta.subagent`. */
+  subagent?: { prompt?: string };
+  /** It hands a subagent's report back, which its chat shows as its answer
+   *  instead of the call. */
+  handback?: { reported?: boolean };
   permission?: { requestId: string; options: PermissionOption[] };
   // ACP's completing update usually omits content, and an absent `content`
   // in `toolCallComplete` would wipe what was shown while it ran.
@@ -127,13 +133,32 @@ interface Run {
   /** The prompt is sent: until then, what the agent sends belongs to the
    *  previous, cancelled one. */
   prompting?: boolean;
+  /** The prompt returned: the agent may still answer (see `untilIdle`), but
+   *  takes no steering, so a message steered now runs as the next turn. */
+  returned?: boolean;
+}
+
+/** A chat the agent's output goes to, and its running turn. */
+interface Lane {
+  readonly chatUri: string;
+  turnId?: string;
+  turnStartedAt: number;
+  markdownPartId?: string;
+  reasoningPartId?: string;
+  /** The agent message its text is of: another one starts a new part. */
+  messageId?: string;
+  readonly toolCalls: Map<string, ToolCallTracking>;
+  /** Set on a subagent's chat: the call that runs the subagent. */
+  readonly spawnedBy?: string;
+  /** A subagent's chat's entry in its session's catalog, kept for a
+   *  session made after it, e.g. once a load has replayed it. */
+  summary?: ChatSummary;
 }
 
 /** One ACP session exposed as one AHP session with exactly one chat. */
-interface Binding {
+interface Binding extends Lane {
   readonly agent: AgentConfig;
   readonly sessionUri: string;
-  readonly chatUri: string;
   readonly cwd: string;
   /** The session's other directories (the `/add-dir` set); `cwd` is the
    *  primary. */
@@ -168,6 +193,10 @@ interface Binding {
    *  unloads it. */
   unloadTimer?: NodeJS.Timeout;
   unloadWhenIdle?: boolean;
+  /** Ends the wait of `untilIdle`. */
+  idle?: () => void;
+  /** Ends it if no row comes: one that does says how long to wait. */
+  idleTimer?: NodeJS.Timeout;
   closing?: Promise<void>;
   /** The directory set changed during a turn; applied when it ends. */
   directoriesDirty?: boolean;
@@ -182,7 +211,6 @@ interface Binding {
   pendingUserText?: string;
   /** A turn was sent from this host, so the agent stores the session. */
   prompted?: boolean;
-  turnId?: string;
   /** The prompt this host is running. */
   run?: Run;
   /** A steering message is on its way to the agent. */
@@ -190,10 +218,9 @@ interface Binding {
   /** A turn completed while a steering message was on its way: the pending
    *  messages run once it's back. */
   drainPending?: boolean;
-  turnStartedAt: number;
-  markdownPartId?: string;
-  reasoningPartId?: string;
-  readonly toolCalls: Map<string, ToolCallTracking>;
+  /** The chats of the subagents its tool calls ran, by the running call's
+   *  id. Chat shows each within that call's card. */
+  subagents?: Map<string, Lane>;
   /** The running turn's unanswered forms, by input request id. */
   inputs?: Map<string, ElicitationRequestEvent>;
   /** The ACP session's config options, once it's created or loaded. */
@@ -240,7 +267,7 @@ function inputFields(
   tracking: ToolCallTracking,
   rawInput: unknown,
   whole: boolean,
-): { toolInput?: string; _meta?: { toolKind: "terminal" } } {
+): { toolInput?: string; _meta?: Record<string, unknown> } {
   if (rawInput === undefined) {
     return {};
   }
@@ -249,21 +276,38 @@ function inputFields(
     typeof (rawInput as { command?: unknown } | null)?.command === "string";
   return {
     toolInput: JSON.stringify(rawInput, null, 2),
-    ...((whole || tracking.described) && terminalMeta(tracking)),
+    ...((whole || tracking.described || tracking.subagent) &&
+      cardMeta(tracking)),
   };
 }
 
-const terminalMeta = (
+/** The card Chat shows a call as, beyond a plain tool's: a subagent's, or a
+ *  terminal's. */
+const cardMeta = (
   tracking: ToolCallTracking,
-): { _meta?: { toolKind: "terminal" } } =>
-  tracking.command ? { _meta: { toolKind: "terminal" } } : {};
+): { _meta?: Record<string, unknown> } =>
+  tracking.subagent
+    ? {
+        _meta: {
+          toolKind: "subagent",
+          subagentDescription: tracking.title,
+        },
+      }
+    : tracking.command
+      ? { _meta: { toolKind: "terminal" } }
+      : {};
 
 /** Takes a call's new title and kind. A shell call's title may be its whole
  *  command line, which Chat's terminal card shows anyway: its intention,
  *  once known, is the title and sticks. */
 function retitle(tracking: ToolCallTracking, call: ToolCallUpdate): void {
   tracking.kind = call.kind ?? tracking.kind;
-  const { intention } = toolMetaOf(call);
+  const { intention, subagent } = toolMetaOf(call);
+  if (subagent) {
+    tracking.subagent = {
+      prompt: subagent.prompt ?? tracking.subagent?.prompt,
+    };
+  }
   if (tracking.kind === "execute" && intention) {
     tracking.title = intention;
     tracking.described = true;
@@ -332,6 +376,10 @@ function failureText(
 
 /** Content URIs of diff sides; see `storeContent`. */
 const CONTENT_SCHEME = "acpcode-content";
+
+/** A subagent's chat is its parent chat's URI plus this and the id of the
+ *  call that runs it. */
+const SUBAGENT_PATH = "/subagent/";
 
 /** AHP provider IDs double as URI schemes VS Code builds draft-session
  *  resources from (`<provider>:/untitled-<uuid>`), so they must be
@@ -491,11 +539,15 @@ export class AcpAgentHost implements Disposable {
   private readonly imageSupport: Record<string, boolean>;
   /** Diff sides served by `resourceRead`, by content URI. */
   private readonly contents = new Map<string, { chat: string; text: string }>();
+  /** The binding whose subagent ran in each subagent chat. */
+  private readonly subagentChats = new Map<string, Binding>();
   private readonly directories: Record<string, string[]>;
   // Agents whose last listing failed; see `bridgesChanged()`.
   private readonly unlisted = new Set<string>();
   /** How long an agent gets to load a session's history. */
   loadTimeoutMs = 60_000;
+  /** How long `untilIdle` waits at most. */
+  idleWaitMs = 3_000;
   /** Listings run to restore the sessions Chat resubscribes to, by agent. */
   private readonly restoring = new Map<string, Promise<void>>();
   private readonly unrestorable = new Set<string>();
@@ -1168,6 +1220,15 @@ export class AcpAgentHost implements Disposable {
         continue;
       }
       const live = this.byAcpSession.get(`${agent.name}\0${info.sessionId}`);
+      // A row without its state (no session index) says nothing.
+      const { state } =
+        (info._meta?.jetbrains as { air?: { state?: unknown } } | undefined)
+          ?.air ?? {};
+      if (state === "running") {
+        clearTimeout(live?.idleTimer);
+      } else if (state !== undefined) {
+        live?.idle?.();
+      }
       if (live && !live.primary) {
         // A forked chat isn't a row of the session list.
         this.mirrorChatRow(live, rowStatus(info));
@@ -1282,7 +1343,12 @@ export class AcpAgentHost implements Disposable {
       status: binding.listedStatus ?? SessionStatus.Idle,
       lifecycle: SessionLifecycle.Ready,
       activeClients: [],
-      chats: (chats.length ? chats : [binding]).map(c => this.chatSummary(c)),
+      chats: (chats.length ? chats : [binding]).flatMap(c => [
+        this.chatSummary(c),
+        ...[...(c.subagents?.values() ?? [])].flatMap(lane =>
+          lane.summary ? [lane.summary] : [],
+        ),
+      ]),
       defaultChat: binding.chatUri,
       workingDirectories: directoryUris(binding),
       // AHP can't change a session's config schema later, only its values,
@@ -1389,6 +1455,7 @@ export class AcpAgentHost implements Disposable {
       origin: { chat: source.chat, turnId: source.turnId },
       turnMessages: new Map(),
       toolCalls: new Map(),
+      subagents: undefined,
       directoriesDirty: false,
       listedStatus: undefined,
       sessionId: undefined,
@@ -1450,6 +1517,66 @@ export class AcpAgentHost implements Disposable {
     this.announceChats(binding);
   }
 
+  /** The chat holding the call `toolCallId`: a subagent's, or the binding's
+   *  own. */
+  private laneHolding(binding: Binding, toolCallId: string): Lane {
+    return (
+      [...(binding.subagents?.values() ?? [])].find(lane =>
+        lane.toolCalls.has(toolCallId),
+      ) ?? binding
+    );
+  }
+
+  /** A read-only chat for the subagent the call `toolCallId` runs, which
+   *  Chat shows within that call's card, as with its own hosts. */
+  // ponytail: kept until its chat is released or unloaded, even once an
+  // edit drops the turn that ran it; drop it with that turn if they pile up.
+  private addSubagent(binding: Binding, toolCallId: string): Lane {
+    const holder = this.laneHolding(binding, toolCallId);
+    const lane: Lane = {
+      // A replayed subagent's id has colons.
+      chatUri: `${binding.chatUri}${SUBAGENT_PATH}${encodeURIComponent(toolCallId)}`,
+      turnStartedAt: 0,
+      toolCalls: new Map(),
+      spawnedBy: toolCallId,
+    };
+    (binding.subagents ??= new Map()).set(toolCallId, lane);
+    this.subagentChats.set(lane.chatUri, binding);
+    const summary: ChatSummary = {
+      resource: lane.chatUri,
+      title: holder.toolCalls.get(toolCallId)?.title ?? "Subagent",
+      status: SessionStatus.Idle,
+      modifiedAt: new Date().toISOString(),
+      interactivity: ChatInteractivity.ReadOnly,
+      origin: { kind: ChatOriginKind.Tool, chat: holder.chatUri, toolCallId },
+    };
+    lane.summary = summary;
+    this.server.create(lane.chatUri, "chat", { ...summary, turns: [] });
+    if (this.server.has(binding.sessionUri)) {
+      this.server.dispatch(binding.sessionUri, {
+        type: ActionType.SessionChatAdded,
+        summary,
+      });
+    }
+    return lane;
+  }
+
+  /** Forgets a chat's subagent chats along with it. */
+  private dropSubagents(binding: Binding): void {
+    for (const lane of binding.subagents?.values() ?? []) {
+      this.subagentChats.delete(lane.chatUri);
+      this.forgetContents(lane.chatUri);
+      this.server.delete(lane.chatUri);
+      if (this.server.has(binding.sessionUri)) {
+        this.server.dispatch(binding.sessionUri, {
+          type: ActionType.SessionChatRemoved,
+          chat: lane.chatUri,
+        });
+      }
+    }
+    binding.subagents = undefined;
+  }
+
   /** Stops tracking a chat on this host; its ACP session is left alone,
    *  apart from stopping a turn that's still running. */
   private releaseChat(chat: Binding): void {
@@ -1458,6 +1585,7 @@ export class AcpAgentHost implements Disposable {
     }
     this.bindings.delete(chat.chatUri);
     this.forgetContents(chat.chatUri);
+    this.dropSubagents(chat);
     if (chat.sessionId) {
       this.byAcpSession.delete(`${chat.agent.name}\0${chat.sessionId}`);
     }
@@ -1491,6 +1619,10 @@ export class AcpAgentHost implements Disposable {
    *  before either snapshot is taken. Unknown URIs (incl. VS Code's
    *  `<provider>:/untitled-…` drafts) are left alone and answer NotFound. */
   private materialize = async (channel: string): Promise<void> => {
+    // Only its chat's run or load makes a subagent's chat.
+    if (channel.includes(SUBAGENT_PATH)) {
+      return;
+    }
     if (!this.bindings.has(channel)) {
       await this.restore(channel);
     }
@@ -1567,6 +1699,7 @@ export class AcpAgentHost implements Disposable {
       return;
     }
     this.server.delete(binding.chatUri);
+    this.dropSubagents(binding);
     binding.owner = undefined;
     binding.ready = undefined;
     binding.toolCalls.clear();
@@ -1609,6 +1742,7 @@ export class AcpAgentHost implements Disposable {
     }
     this.server.delete(binding.chatUri);
     this.forgetContents(binding.chatUri);
+    this.dropSubagents(binding);
     binding.ready = undefined;
     binding.toolCalls.clear();
     binding.turnMessages.clear();
@@ -2103,6 +2237,14 @@ export class AcpAgentHost implements Disposable {
   // --- client actions --------------------------------------------------------
 
   private onClientAction = (channel: string, action: StateAction): void => {
+    const subagentOf = this.subagentChats.get(channel);
+    if (subagentOf) {
+      // Read-only: Chat only answers its calls' permission requests.
+      if (action.type === ActionType.ChatToolCallConfirmed) {
+        this.confirmToolCall(subagentOf, action);
+      }
+      return;
+    }
     const binding = this.bindings.get(channel);
     if (!binding) {
       return;
@@ -2200,28 +2342,36 @@ export class AcpAgentHost implements Disposable {
           );
         return;
       }
-      case ActionType.ChatToolCallConfirmed: {
-        const tracking = binding.toolCalls.get(action.toolCallId);
-        const permission = tracking?.permission;
-        if (!tracking || !permission) {
-          return;
-        }
-        const optionId =
-          action.selectedOptionId ??
-          plainChoice(permission.options, action.approved)?.optionId ??
-          null;
-        this.pool
-          .get(binding.agent.name)
-          ?.resolvePermission(permission.requestId, optionId);
-        tracking.permission = undefined;
-        tracking.phase = action.approved ? "running" : "done";
-        if (binding.run) {
-          this.promoteSteered(binding, binding.run);
-        }
+      case ActionType.ChatToolCallConfirmed:
+        this.confirmToolCall(binding, action);
         return;
-      }
     }
   };
+
+  private confirmToolCall(
+    binding: Binding,
+    action: ChatToolCallConfirmedAction,
+  ): void {
+    const tracking = this.laneHolding(binding, action.toolCallId).toolCalls.get(
+      action.toolCallId,
+    );
+    const permission = tracking?.permission;
+    if (!tracking || !permission) {
+      return;
+    }
+    const optionId =
+      action.selectedOptionId ??
+      plainChoice(permission.options, action.approved)?.optionId ??
+      null;
+    this.pool
+      .get(binding.agent.name)
+      ?.resolvePermission(permission.requestId, optionId);
+    tracking.permission = undefined;
+    tracking.phase = action.approved ? "running" : "done";
+    if (binding.run) {
+      this.promoteSteered(binding, binding.run);
+    }
+  }
 
   private async runTurn(
     binding: Binding,
@@ -2252,12 +2402,18 @@ export class AcpAgentHost implements Disposable {
       if (binding.run !== run || binding.turnId !== run.turnId) {
         return; // cancelled or truncated meanwhile
       }
+      // Its row says when the agent is done (see `untilIdle`).
+      this.watchList(binding.agent, binding.cwd);
       run.prompting = true;
       const { stopReason, failureTitle, usage } = await client.prompt(
         binding.sessionId!,
         message.text,
         toAttachments(message),
       );
+      run.returned = true;
+      if (!failureTitle && stopReason !== "cancelled") {
+        await this.untilIdle(binding, client);
+      }
       if (usage) {
         this.server.dispatch(binding.chatUri, {
           type: ActionType.ChatUsage,
@@ -2355,6 +2511,7 @@ export class AcpAgentHost implements Disposable {
     )?.steeringMessage;
     if (
       !run?.prompting ||
+      run.returned ||
       run.steered || // one at a time: `promoteSteered` sends the next
       !pending ||
       binding.steering ||
@@ -2461,6 +2618,31 @@ export class AcpAgentHost implements Disposable {
     this.steer(binding); // one that replaced it meanwhile
   }
 
+  /** Once a prompt returns, its agent may still answer: claude-agent-acp
+   *  returns it once its own turn ends with no subagent running, though one
+   *  that finished meanwhile gets an answer after. It's done once its
+   *  session's row turns idle (see `onListChanges`), or the turn is
+   *  cancelled. With no row saying it still runs, the wait is `idleWaitMs`
+   *  at most; a bridge without a session index isn't waited for. */
+  // ponytail: an idle row that comes before the prompt returns is missed,
+  // and the wait runs out instead: it can't be told from one of before the
+  // turn.
+  private untilIdle(binding: Binding, client: AgentClient): Promise<void> {
+    if (!this.idleWaitMs || !client.canIndexSessions()) {
+      return Promise.resolve();
+    }
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(binding.idleTimer);
+        binding.idle = binding.idleTimer = undefined;
+        resolve();
+      };
+      // Rows may not come, e.g. for a list the bridge failed to watch.
+      binding.idleTimer = setTimeout(done, this.idleWaitMs);
+      binding.idle = done;
+    });
+  }
+
   private endTurn(
     binding: Binding,
     type: ActionType.ChatTurnComplete | ActionType.ChatTurnCancelled,
@@ -2475,13 +2657,26 @@ export class AcpAgentHost implements Disposable {
       turnId,
       duration: Date.now() - binding.turnStartedAt,
     });
-    this.clearTurn(binding);
+    this.clearTurn(binding, type);
   }
 
   /** A turn is over, however it ended: a directory change that arrived
-   *  during it can be applied now. */
-  private clearTurn(binding: Binding): void {
+   *  during it can be applied now, and its subagents are done too. */
+  private clearTurn(
+    binding: Binding,
+    ended:
+      | ActionType.ChatTurnComplete
+      | ActionType.ChatTurnCancelled = ActionType.ChatTurnCancelled,
+    failed = false,
+  ): void {
     binding.turnId = undefined;
+    binding.idle?.();
+    // ponytail: background subagents end here too, and their later updates
+    // are dropped: claude-agent-acp 0.101.1 holds the prompt until they hand
+    // back. Keep their chats running if we ever ask for `backgroundSubagents`.
+    for (const lane of binding.subagents?.values() ?? []) {
+      this.endSubagentTurn(binding, lane, ended, failed);
+    }
     // Chat can't answer them now; the agent stops waiting.
     for (const { requestId } of binding.inputs?.values() ?? []) {
       this.pool
@@ -2506,17 +2701,109 @@ export class AcpAgentHost implements Disposable {
       },
     });
     if (binding.turnId === turnId) {
-      this.clearTurn(binding);
+      this.clearTurn(binding, ActionType.ChatTurnCancelled, true);
     }
   }
 
   // --- ACP → AHP mapping -----------------------------------------------------
 
-  private beginTurn(binding: Binding, turnId: string): void {
-    binding.turnId = turnId;
-    binding.turnStartedAt = Date.now();
-    binding.markdownPartId = undefined;
-    binding.reasoningPartId = undefined;
+  private beginTurn(lane: Lane, turnId: string): void {
+    lane.turnId = turnId;
+    lane.turnStartedAt = Date.now();
+    lane.markdownPartId = undefined;
+    lane.reasoningPartId = undefined;
+  }
+
+  /** Where a tool call or text goes, and the turn there: a subagent's go
+   *  to its chat, where a turn runs while the subagent does. None for a
+   *  call there's nothing left to show of. */
+  private laneOf(
+    binding: Binding,
+    update: Pick<ToolCallUpdate, "_meta"> & { toolCallId?: string },
+    turnId: string,
+  ): { lane: Lane; turnId: string } | undefined {
+    const parent = toolMetaOf(update).parentToolCallId;
+    // An update that names no parent goes where its call is.
+    const lane = parent
+      ? (binding.subagents?.get(parent) ?? this.addSubagent(binding, parent))
+      : update.toolCallId
+        ? this.laneHolding(binding, update.toolCallId)
+        : binding;
+    if (!lane.spawnedBy) {
+      return { lane, turnId };
+    }
+    if (
+      !lane.turnId &&
+      update.toolCallId &&
+      lane.toolCalls.get(update.toolCallId)?.phase === "done"
+    ) {
+      return undefined; // a late report of a call its subagent finished
+    }
+    return { lane, turnId: this.subagentTurn(binding, lane) };
+  }
+
+  /** The running turn of a subagent's chat, started if there's none. */
+  private subagentTurn(binding: Binding, lane: Lane): string {
+    if (lane.turnId) {
+      return lane.turnId;
+    }
+    const spawn = lane.spawnedBy
+      ? this.laneHolding(binding, lane.spawnedBy).toolCalls.get(lane.spawnedBy)
+      : undefined;
+    const laneTurn = randomUUID();
+    this.beginTurn(lane, laneTurn);
+    this.server.dispatch(lane.chatUri, {
+      type: ActionType.ChatTurnStarted,
+      turnId: laneTurn,
+      startedAt: new Date().toISOString(),
+      message: {
+        text: spawn?.subagent?.prompt ?? spawn?.title ?? "",
+        origin: { kind: MessageKind.Tool },
+      },
+    });
+    this.setSubagentStatus(binding, lane, SessionStatus.InProgress);
+    return laneTurn;
+  }
+
+  private endSubagentTurn(
+    binding: Binding,
+    lane: Lane,
+    type: ActionType.ChatTurnComplete | ActionType.ChatTurnCancelled,
+    failed = false,
+  ): void {
+    if (!lane.turnId) {
+      return;
+    }
+    this.server.dispatch(lane.chatUri, {
+      type,
+      turnId: lane.turnId,
+      duration: Date.now() - lane.turnStartedAt,
+    });
+    lane.turnId = undefined;
+    this.setSubagentStatus(
+      binding,
+      lane,
+      failed ? SessionStatus.Error : SessionStatus.Idle,
+    );
+  }
+
+  /** Chat reads a subagent's state off its chat's catalog entry. */
+  private setSubagentStatus(
+    binding: Binding,
+    lane: Lane,
+    status: SessionStatus,
+  ): void {
+    const changes = { status, modifiedAt: new Date().toISOString() };
+    if (lane.summary) {
+      lane.summary = { ...lane.summary, ...changes };
+    }
+    if (this.server.has(binding.sessionUri)) {
+      this.server.dispatch(binding.sessionUri, {
+        type: ActionType.SessionChatUpdated,
+        chat: lane.chatUri,
+        changes,
+      });
+    }
   }
 
   private startTurn(binding: Binding, text: string): void {
@@ -2625,35 +2912,65 @@ export class AcpAgentHost implements Disposable {
     if (!binding.replaying && binding.run && !binding.run.prompting) {
       return; // the tail of a cancelled prompt
     }
-    const chat = binding.chatUri;
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
-      case "agent_thought_chunk":
+      case "agent_thought_chunk": {
+        const routed = this.laneOf(binding, update, turnId);
+        if (!routed) {
+          return;
+        }
+        const { lane, turnId: laneTurn } = routed;
         if (
+          lane === binding &&
           update.sessionUpdate === "agent_message_chunk" &&
           update.messageId
         ) {
           binding.turnMessages.set(turnId, update.messageId);
         }
+        if (update.messageId && update.messageId !== lane.messageId) {
+          lane.messageId = update.messageId;
+          lane.markdownPartId = undefined;
+          lane.reasoningPartId = undefined;
+        }
         if (update.content.type === "text") {
           this.appendText(
-            binding,
-            turnId,
+            lane,
+            laneTurn,
             update.sessionUpdate === "agent_message_chunk",
             update.content.text,
           );
         }
         return;
+      }
       case "tool_call":
-        this.startToolCall(binding, turnId, update);
-        this.updateToolCall(binding, turnId, update);
-        return;
-      case "tool_call_update":
-        if (!binding.toolCalls.has(update.toolCallId)) {
-          this.startToolCall(binding, turnId, update);
+      case "tool_call_update": {
+        const routed = this.laneOf(binding, update, turnId);
+        if (!routed) {
+          return;
         }
-        this.updateToolCall(binding, turnId, update);
+        const { lane, turnId: laneTurn } = routed;
+        if (toolMetaOf(update).handback) {
+          this.handBack(binding, lane, laneTurn, update);
+          return;
+        }
+        if (
+          update.sessionUpdate === "tool_call" ||
+          !lane.toolCalls.has(update.toolCallId)
+        ) {
+          this.startToolCall(lane, laneTurn, update);
+        }
+        this.updateToolCall(binding, lane, laneTurn, update);
+        // Its subagent's chat runs from when it's given its task.
+        const spawn = lane.toolCalls.get(update.toolCallId);
+        if (spawn?.subagent?.prompt && spawn.phase !== "done") {
+          this.subagentTurn(
+            binding,
+            binding.subagents?.get(update.toolCallId) ??
+              this.addSubagent(binding, update.toolCallId),
+          );
+        }
         return;
+      }
       // ponytail: plan, usage and mode updates aren't mapped yet.
     }
   }
@@ -2661,19 +2978,17 @@ export class AcpAgentHost implements Disposable {
   /** Streams agent text into the turn: consecutive chunks of the same kind
    *  extend one part; switching kinds starts a new one. */
   private appendText(
-    binding: Binding,
+    lane: Lane,
     turnId: string,
     isMessage: boolean,
     text: string,
   ): void {
-    const current = isMessage
-      ? binding.markdownPartId
-      : binding.reasoningPartId;
+    const current = isMessage ? lane.markdownPartId : lane.reasoningPartId;
     const partId = current ?? randomUUID();
-    binding.markdownPartId = isMessage ? partId : undefined;
-    binding.reasoningPartId = isMessage ? undefined : partId;
+    lane.markdownPartId = isMessage ? partId : undefined;
+    lane.reasoningPartId = isMessage ? undefined : partId;
     if (current) {
-      this.server.dispatch(binding.chatUri, {
+      this.server.dispatch(lane.chatUri, {
         type: isMessage ? ActionType.ChatDelta : ActionType.ChatReasoning,
         turnId,
         partId,
@@ -2683,7 +2998,7 @@ export class AcpAgentHost implements Disposable {
       const kind = isMessage
         ? ResponsePartKind.Markdown
         : ResponsePartKind.Reasoning;
-      this.server.dispatch(binding.chatUri, {
+      this.server.dispatch(lane.chatUri, {
         type: ActionType.ChatResponsePart,
         turnId,
         part: { kind, id: partId, content: text },
@@ -2695,12 +3010,12 @@ export class AcpAgentHost implements Disposable {
    *  call starts out running; a later permission request moves it back to
    *  pending-confirmation (a legal `toolCallReady` transition). */
   private startToolCall(
-    binding: Binding,
+    lane: Lane,
     turnId: string,
     call: ToolCallUpdate,
   ): void {
-    binding.markdownPartId = undefined;
-    binding.reasoningPartId = undefined;
+    lane.markdownPartId = undefined;
+    lane.reasoningPartId = undefined;
     const tracking: ToolCallTracking = {
       turnId,
       title: "Tool call",
@@ -2708,15 +3023,15 @@ export class AcpAgentHost implements Disposable {
     };
     retitle(tracking, call);
     const { title } = tracking;
-    binding.toolCalls.set(call.toolCallId, tracking);
-    this.server.dispatch(binding.chatUri, {
+    lane.toolCalls.set(call.toolCallId, tracking);
+    this.server.dispatch(lane.chatUri, {
       type: ActionType.ChatToolCallStart,
       turnId,
       toolCallId: call.toolCallId,
       toolName: toolMetaOf(call).toolName ?? call.kind ?? "other",
       displayName: title,
     });
-    this.server.dispatch(binding.chatUri, {
+    this.server.dispatch(lane.chatUri, {
       type: ActionType.ChatToolCallReady,
       turnId,
       toolCallId: call.toolCallId,
@@ -2725,11 +3040,11 @@ export class AcpAgentHost implements Disposable {
       ...inputFields(tracking, call.rawInput, true),
       confirmed: ToolCallConfirmationReason.NotNeeded,
     });
-    this.setToolContent(binding, turnId, call);
+    this.setToolContent(lane, turnId, call);
   }
 
   private toolContent(
-    binding: Binding,
+    lane: Lane,
     tracking: ToolCallTracking,
     content: ToolCallContent[] | null | undefined,
   ): ToolResultContent[] | undefined {
@@ -2751,7 +3066,7 @@ export class AcpAgentHost implements Disposable {
         const side = (text: string) => ({
           uri: file,
           content: {
-            uri: this.storeContent(binding, text),
+            uri: this.storeContent(lane, text),
             contentType: "text/plain",
           },
         });
@@ -2782,14 +3097,14 @@ export class AcpAgentHost implements Disposable {
   /** Keeps a diff side for Chat to `resourceRead`, while the chat is open.
    *  Its URI is a hash: a plain path survives Chat's URI round trip, and a
    *  side sent again (each update repeats it) is kept once. */
-  private storeContent(binding: Binding, text: string): string {
+  private storeContent(lane: Lane, text: string): string {
     const hash = createHash("sha256")
-      .update(binding.chatUri)
+      .update(lane.chatUri)
       .update("\0")
       .update(text)
       .digest("hex");
     const uri = `${CONTENT_SCHEME}:/${hash}`;
-    this.contents.set(uri, { chat: binding.chatUri, text });
+    this.contents.set(uri, { chat: lane.chatUri, text });
     return uri;
   }
 
@@ -2802,18 +3117,18 @@ export class AcpAgentHost implements Disposable {
   }
 
   private setToolContent(
-    binding: Binding,
+    lane: Lane,
     turnId: string,
     update: ToolCallUpdate,
   ): void {
-    const tracking = binding.toolCalls.get(update.toolCallId);
+    const tracking = lane.toolCalls.get(update.toolCallId);
     const content =
-      tracking && this.toolContent(binding, tracking, update.content);
+      tracking && this.toolContent(lane, tracking, update.content);
     if (!tracking || !content) {
       return;
     }
     tracking.content = content;
-    this.server.dispatch(binding.chatUri, {
+    this.server.dispatch(lane.chatUri, {
       type: ActionType.ChatToolCallContentChanged,
       turnId,
       toolCallId: update.toolCallId,
@@ -2821,30 +3136,52 @@ export class AcpAgentHost implements Disposable {
     });
   }
 
+  /** Takes an update of a call in `lane`, the binding's chat or one of its
+   *  subagents'. */
   private updateToolCall(
     binding: Binding,
+    lane: Lane,
     turnId: string,
     update: ToolCallUpdate,
   ): void {
-    const tracking = binding.toolCalls.get(update.toolCallId);
+    const tracking = lane.toolCalls.get(update.toolCallId);
     if (!tracking || tracking.phase === "done") {
       return;
     }
     retitle(tracking, update);
     if (update.status === "completed" || update.status === "failed") {
       tracking.phase = "done";
-      this.server.dispatch(binding.chatUri, {
+      const content =
+        this.toolContent(lane, tracking, update.content) ?? tracking.content;
+      // Its subagent is done: Chat links the card to the subagent's chat.
+      const spawned = binding.subagents?.get(update.toolCallId);
+      if (spawned) {
+        this.endSubagentTurn(
+          binding,
+          spawned,
+          ActionType.ChatTurnComplete,
+          update.status === "failed",
+        );
+      }
+      this.server.dispatch(lane.chatUri, {
         type: ActionType.ChatToolCallComplete,
         turnId,
         toolCallId: update.toolCallId,
         // A shell call it never knew the description of.
-        ...terminalMeta(tracking),
+        ...cardMeta(tracking),
         result: {
           success: update.status === "completed",
           pastTenseMessage: tracking.title,
-          content:
-            this.toolContent(binding, tracking, update.content) ??
-            tracking.content,
+          content: spawned
+            ? [
+                ...(content ?? []),
+                {
+                  type: ToolResultContentType.Subagent,
+                  resource: spawned.chatUri,
+                  title: tracking.title,
+                },
+              ]
+            : content,
           ...(update.status === "failed"
             ? {
                 error: {
@@ -2864,7 +3201,7 @@ export class AcpAgentHost implements Disposable {
     }
     // Agents that stream a tool's input send it whole in a later update.
     if (update.title || update.rawInput !== undefined) {
-      this.server.dispatch(binding.chatUri, {
+      this.server.dispatch(lane.chatUri, {
         type: ActionType.ChatToolCallReady,
         turnId,
         toolCallId: update.toolCallId,
@@ -2874,7 +3211,37 @@ export class AcpAgentHost implements Disposable {
         confirmed: ToolCallConfirmationReason.NotNeeded,
       });
     }
-    this.setToolContent(binding, turnId, update);
+    this.setToolContent(lane, turnId, update);
+  }
+
+  /** A subagent's hand-back: its chat shows the report as the subagent's
+   *  answer, and its turn ends with it. The call is kept, unshown, so its later
+   *  updates, which may not name the subagent, find this chat. */
+  private handBack(
+    binding: Binding,
+    lane: Lane,
+    turnId: string,
+    update: ToolCallUpdate,
+  ): void {
+    let tracking = lane.toolCalls.get(update.toolCallId);
+    if (!tracking) {
+      tracking = { turnId, title: "", phase: "running", handback: {} };
+      lane.toolCalls.set(update.toolCallId, tracking);
+    }
+    const report = toolMetaOf(update).handback?.report;
+    // Only a subagent's chat shows its report.
+    if (report && lane.spawnedBy && !tracking.handback?.reported) {
+      tracking.handback = { reported: true };
+      lane.markdownPartId = undefined;
+      lane.reasoningPartId = undefined;
+      this.appendText(lane, turnId, true, report);
+    }
+    if (update.status === "completed" || update.status === "failed") {
+      tracking.phase = "done";
+      if (update.status === "completed" && lane.spawnedBy) {
+        this.endSubagentTurn(binding, lane, ActionType.ChatTurnComplete);
+      }
+    }
   }
 
   private onPermissionRequest(
@@ -2897,19 +3264,25 @@ export class AcpAgentHost implements Disposable {
       return;
     }
     const { toolCall } = request;
-    if (!binding.toolCalls.has(toolCall.toolCallId)) {
-      this.startToolCall(binding, turnId, toolCall);
+    // A finished call doesn't ask: one that does is the binding's own.
+    const { lane, turnId: laneTurn } = this.laneOf(
+      binding,
+      toolCall,
+      turnId,
+    ) ?? { lane: binding, turnId };
+    if (!lane.toolCalls.has(toolCall.toolCallId)) {
+      this.startToolCall(lane, laneTurn, toolCall);
     }
-    const tracking = binding.toolCalls.get(toolCall.toolCallId)!;
+    const tracking = lane.toolCalls.get(toolCall.toolCallId)!;
     retitle(tracking, toolCall);
     tracking.phase = "pending";
     tracking.permission = {
       requestId: request.requestId,
       options: request.options,
     };
-    this.server.dispatch(binding.chatUri, {
+    this.server.dispatch(lane.chatUri, {
       type: ActionType.ChatToolCallReady,
-      turnId,
+      turnId: laneTurn,
       toolCallId: toolCall.toolCallId,
       invocationMessage: tracking.title,
       confirmationTitle: tracking.title,

@@ -1,4 +1,5 @@
 // node --test src/acp/agentClient.test.ts
+import type { ToolCallUpdate } from "@agentclientprotocol/sdk";
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import type { Attachment } from "../shared/sessionViewProtocol.ts";
@@ -9,6 +10,7 @@ import {
 } from "./agentClient.ts";
 import { fakeAgent } from "./fakeAgent.test-util.ts";
 import { waitFor } from "./fakeClaude.test-util.ts";
+import { toolMetaOf } from "./toolMeta.ts";
 
 function clientForSteering(response: SteeringResponse) {
   const client = new AgentClient("/workspace", {
@@ -81,6 +83,198 @@ test("failed steering does not echo a message the agent did not accept", async (
   assert.deepEqual(updates, []);
 });
 
+test("each subagent's session folds into its root's, its launch the call that runs it", async t => {
+  // claude-agent-acp 0.101.1, AIR's `nativeSubagentSessions`.
+  const entryPoint = fakeAgent(t, (message, send) => {
+    const update = (sessionId: string, update: object) =>
+      send({ method: "session/update", params: { sessionId, update } });
+    const spawn = (
+      sessionId: string,
+      subagentSessionId: string,
+      task: object,
+    ) =>
+      update(sessionId, {
+        sessionUpdate: "subagent_spawned",
+        subagentSessionId,
+        name: `Run ${subagentSessionId}`,
+        task: "Look",
+        capabilities: {},
+        ...task,
+      });
+    if (message.method === "initialize") {
+      // It says whether it was asked to.
+      update("s0", {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: String(
+            message.params.clientCapabilities._meta.jetbrains.air.capabilities.includes(
+              "nativeSubagentSessions",
+            ),
+          ),
+        },
+      });
+    } else if (message.method === "session/prompt") {
+      spawn("s1", "c1", { prompt: "Look for X" });
+      update("c1", {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Look for X" },
+      });
+      update("c1", {
+        sessionUpdate: "config_option_update",
+        configOptions: [],
+      });
+      update("c1", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Looking." },
+      });
+      // A replayed one has only its task.
+      spawn("c1", "c2", {});
+      update("c2", {
+        sessionUpdate: "tool_call",
+        toolCallId: "r1",
+        title: "Read",
+      });
+      // A session nobody spawned is its own.
+      update("x1", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Elsewhere." },
+      });
+      send({
+        method: "_session/list/changes",
+        params: { sessions: [], removed: [] },
+      });
+      send({
+        id: `perm-${message.id}`,
+        method: "session/request_permission",
+        params: {
+          sessionId: "c2",
+          toolCall: { toolCallId: "r1" },
+          options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+        },
+      });
+    } else if (String(message.id).startsWith("perm-")) {
+      send({
+        id: `form-${String(message.id).slice("perm-".length)}`,
+        method: "elicitation/create",
+        params: {
+          sessionId: "c2",
+          mode: "form",
+          message: "Name?",
+          requestedSchema: { type: "object", properties: {} },
+        },
+      });
+    } else if (String(message.id).startsWith("form-")) {
+      update("c1", {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "c2",
+        state: "completed",
+      });
+      update("s1", {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "c1",
+        state: "cancelled",
+      });
+      send({
+        id: Number(String(message.id).slice("form-".length)),
+        result: { stopReason: "end_turn" },
+      });
+    }
+  });
+  const client = new AgentClient(
+    "/",
+    {
+      append: () => undefined,
+      appendLine: () => undefined,
+      dispose: () => undefined,
+    },
+    { elicitation: true },
+  );
+  t.after(() => client.dispose());
+  const seen: object[] = [];
+  const offered: string[] = [];
+  client.onSessionUpdate(({ sessionId, update }) => {
+    const text =
+      "content" in update &&
+      !Array.isArray(update.content) &&
+      update.content?.type === "text"
+        ? update.content.text
+        : undefined;
+    if (sessionId === "s0") {
+      offered.push(text ?? "");
+      return;
+    }
+    const { parentToolCallId, subagent } = toolMetaOf(update);
+    seen.push({
+      sessionId,
+      kind: update.sessionUpdate,
+      ...("toolCallId" in update && { id: update.toolCallId }),
+      ...(parentToolCallId && { parent: parentToolCallId }),
+      ...(update.sessionUpdate === "tool_call_update" && {
+        status: update.status,
+      }),
+      ...(subagent && { task: subagent.prompt }),
+      ...(text && { text }),
+    });
+  });
+  const lists: unknown[] = [];
+  client.onSessionListChanges(changes => lists.push(changes));
+  const asked: object[] = [];
+  client.onPermissionRequest(({ requestId, sessionId, toolCall }) => {
+    asked.push({ sessionId, parent: toolMetaOf(toolCall).parentToolCallId });
+    client.resolvePermission(requestId, "allow");
+  });
+  client.onElicitationRequest(({ requestId, sessionId }) => {
+    asked.push({ sessionId, form: true });
+    client.resolveElicitation(requestId, { action: "decline" });
+  });
+
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    entryPoint,
+  );
+  await client.prompt("s1", "hi");
+
+  assert.deepEqual(offered, ["true"]);
+  // The subagents' tasks and settings aren't their roots'.
+  assert.deepEqual(seen, [
+    { sessionId: "s1", kind: "user_message_chunk", text: "hi" },
+    { sessionId: "s1", kind: "tool_call", id: "c1", task: "Look for X" },
+    {
+      sessionId: "s1",
+      kind: "agent_message_chunk",
+      parent: "c1",
+      text: "Looking.",
+    },
+    {
+      sessionId: "s1",
+      kind: "tool_call",
+      id: "c2",
+      parent: "c1",
+      task: "Look",
+    },
+    { sessionId: "s1", kind: "tool_call", id: "r1", parent: "c2" },
+    { sessionId: "x1", kind: "agent_message_chunk", text: "Elsewhere." },
+    {
+      sessionId: "s1",
+      kind: "tool_call_update",
+      id: "c2",
+      parent: "c1",
+      status: "completed",
+    },
+    { sessionId: "s1", kind: "tool_call_update", id: "c1", status: "failed" },
+  ]);
+  assert.deepEqual(lists, [{ sessions: [], removed: [] }]);
+  assert.deepEqual(asked, [
+    { sessionId: "s1", parent: "c2" },
+    { sessionId: "s1", form: true },
+  ]);
+});
+
 test("cancelling a prompt answers its session's pending permission request as cancelled", async t => {
   // Asks permission on every prompt, then reports the answer it got as a
   // message chunk and ends the turn.
@@ -91,7 +285,10 @@ test("cancelling a prompt answers its session's pending permission request as ca
         method: "session/request_permission",
         params: {
           sessionId: message.params.sessionId,
-          toolCall: { toolCallId: "t1" },
+          toolCall: {
+            toolCallId: "t1",
+            rawInput: { command: "npm test", description: "Run the tests" },
+          },
           options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
         },
       });
@@ -140,16 +337,19 @@ test("cancelling a prompt answers its session's pending permission request as ca
   });
   const resolved: string[] = [];
   client.onPermissionResolved(({ requestId }) => resolved.push(requestId));
-  const asked = new Promise<{ requestId: string }>(resolve =>
-    client.onPermissionRequest(resolve),
+  const asked = new Promise<{ requestId: string; toolCall: ToolCallUpdate }>(
+    resolve => client.onPermissionRequest(resolve),
   );
 
   const turn = client.prompt("s1", "hi");
-  const { requestId } = await asked;
+  const { requestId, toolCall } = await asked;
   client.cancelPrompt("s2");
   const resolvedByOtherSession = [...resolved];
   client.cancelPrompt("s1");
 
+  // The agent's kind puts the call in shared terms, as it does its updates.
+  assert.equal(toolMetaOf(toolCall).intention, "Run the tests");
+  assert.equal("sessionUpdate" in toolCall, false);
   assert.deepEqual(resolvedByOtherSession, []);
   assert.deepEqual(resolved, [requestId]);
   assert.equal((await turn).stopReason, "cancelled");
