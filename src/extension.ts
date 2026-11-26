@@ -5,8 +5,13 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vscode from "vscode";
 import { AgentConnectionPool } from "./acp/agentPool.ts";
+import type { AgentConfig } from "./acp/agents/config.ts";
 import { setBridgesDir } from "./acp/bridges.ts";
-import { installBridges } from "./bridgeInstaller.ts";
+import {
+  checkBridgeUpdates,
+  installBridges,
+  UPDATE_CHECK_INTERVAL_MS,
+} from "./bridgeInstaller.ts";
 import {
   addAgentCommand,
   editAgentsConfigCommand,
@@ -38,10 +43,21 @@ export function activate(context: vscode.ExtensionContext) {
   const treeProvider = new SessionsTreeProvider(agentPool, sessionViewProvider);
   // The tree's session lists fetched while a bridge was missing show an error
   // until refreshed. (The agent host notices installs itself.)
-  const installAndRefresh = (update: boolean) =>
-    installBridges(update).then(changed => changed && treeProvider.refresh());
+  const installAndRefresh = (update: boolean, only?: AgentConfig["kind"][]) =>
+    installBridges(update, only).then(
+      changed => changed && treeProvider.refresh(),
+    );
+  const checkUpdates = () =>
+    checkBridgeUpdates(context.globalState, kinds =>
+      installAndRefresh(true, kinds),
+    );
+  const updateTimer = setInterval(
+    () => void checkUpdates(),
+    UPDATE_CHECK_INTERVAL_MS,
+  );
 
   context.subscriptions.push(
+    { dispose: () => clearInterval(updateTimer) },
     agentPool,
     treeProvider,
     sessionViewProvider,
@@ -135,7 +151,8 @@ export function activate(context: vscode.ExtensionContext) {
     ),
   );
 
-  void installAndRefresh(false);
+  // After the startup install, so a missing bridge isn't offered as an update.
+  void installAndRefresh(false).then(checkUpdates);
   startAgentHost(context);
 }
 

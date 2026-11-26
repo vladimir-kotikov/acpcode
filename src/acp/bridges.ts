@@ -195,6 +195,20 @@ export function installBridge(
   return pending;
 }
 
+/** The version `spec` (an npm version, range or dist-tag) resolves to in the
+ *  registry: for a range, its newest match. */
+export async function resolveBridgeVersion(
+  kind: Kind,
+  spec: string,
+): Promise<string> {
+  // A range matching several versions lists them all, oldest first.
+  const resolved = JSON.parse(
+    await npm(["view", `${bridgePackage(kind)}@${spec}`, "version", "--json"]),
+  ) as string | string[] | undefined;
+  // No match at all is npm's own E404.
+  return Array.isArray(resolved) ? resolved.at(-1)! : resolved!;
+}
+
 /** Other processes (windows) may install concurrently: each builds in a temp
  *  dir and renames it into place, so a version dir is always complete. */
 async function install(
@@ -208,12 +222,7 @@ async function install(
   const current = installedBridge(kind);
 
   report(`Resolving ${packageName}@${spec}`);
-  // A range matching several versions lists them all, oldest first.
-  const resolved = JSON.parse(
-    await npm(["view", `${packageName}@${spec}`, "version", "--json"]),
-  ) as string | string[] | undefined;
-  // No match at all is npm's own E404.
-  const version = Array.isArray(resolved) ? resolved.at(-1)! : resolved!;
+  const version = await resolveBridgeVersion(kind, spec);
   if (version === current?.version) {
     writeCurrent(kind, { ...current, spec });
     return { version, changed: false };
