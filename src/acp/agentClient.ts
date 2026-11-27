@@ -6,7 +6,6 @@ import {
   RequestError,
   type AgentCapabilities,
   type AnyMessage,
-  type AvailableCommand,
   type ClientContext,
   type ContentBlock,
   type CreateElicitationRequest,
@@ -256,9 +255,6 @@ export type ElicitationRequestEvent = {
   sessionId: SessionId;
   form: Form;
 };
-export type TranscriptResetEvent = {
-  sessionId: SessionId;
-};
 
 export type SteeringResponse =
   | { outcome: "injected" }
@@ -300,8 +296,7 @@ const isTextual = (mimeType: string | undefined): boolean =>
 export class AgentClient implements Disposable {
   private child?: ChildProcessWithoutNullStreams;
   private agent?: ClientContext;
-  // Set in `connect()` — read by `prompt()` to look up this kind's reset
-  // command (see `AgentKind.resetCommand`).
+  // Set in `connect()`.
   private kind?: AgentKind;
   private readonly pendingPermissions = new Map<
     string,
@@ -351,7 +346,6 @@ export class AgentClient implements Disposable {
   private readonly permissionResolvedEmitter = new Emitter<{
     requestId: string;
   }>();
-  private readonly transcriptResetEmitter = new Emitter<TranscriptResetEvent>();
   private readonly elicitationRequestEmitter =
     new Emitter<ElicitationRequestEvent>();
 
@@ -365,12 +359,6 @@ export class AgentClient implements Disposable {
   readonly onPermissionResolved = this.permissionResolvedEmitter.event;
   /** Only with `elicitation` on; see the constructor. */
   readonly onElicitationRequest = this.elicitationRequestEmitter.event;
-  // Fired instead of (just before) the normal echo when `prompt()` recognizes
-  // the agent's own history-reset command (see `AgentKind.resetCommand`) — every view
-  // sharing this connection's session needs it, same reasoning as
-  // `echoUserMessage`'s doc comment, so it rides the same emitter pattern
-  // rather than being each view's own problem to detect.
-  readonly onTranscriptReset = this.transcriptResetEmitter.event;
 
   /** `elicitation`: tell the agent it can ask the user to fill in forms,
    *  for a frontend that answers `onElicitationRequest`. The agent waits for
@@ -475,17 +463,10 @@ export class AgentClient implements Disposable {
         this.sessionUpdateEmitter.fire({
           sessionId,
           update:
-            update.sessionUpdate === "available_commands_update"
-              ? {
-                  ...update,
-                  availableCommands: this.withResetCommand(
-                    update.availableCommands,
-                  ),
-                }
-              : update.sessionUpdate === "compaction_update" ||
-                  update.sessionUpdate === "compaction_summary_chunk"
-                ? compactionAsToolCall(sessionId, update, this.compactions)
-                : (this.kind?.mapUpdate?.(update) ?? update),
+            update.sessionUpdate === "compaction_update" ||
+            update.sessionUpdate === "compaction_summary_chunk"
+              ? compactionAsToolCall(sessionId, update, this.compactions)
+              : (this.kind?.mapUpdate?.(update) ?? update),
         });
       })
       // After `session/update`: the SDK passes each incoming message down its
@@ -957,19 +938,6 @@ export class AgentClient implements Disposable {
     failureTitle?: string;
     usage?: Usage;
   }> {
-    // Checked before echoing: the agent's CLI drops its own context either
-    // way, but nothing in ACP tells a client that happened (no "history
-    // reset" update kind exists) — so without this, the display would just
-    // keep accumulating right through it. Matched on the command word alone
-    // (ignoring any trailing args) the same way the bridges themselves parse
-    // their own local commands.
-    const resetCommand = this.kind?.resetCommand;
-    if (
-      resetCommand &&
-      `/${resetCommand.name}` === text.trim().split(/\s+/, 1)[0]
-    ) {
-      this.transcriptResetEmitter.fire({ sessionId });
-    }
     const blocks = await this.buildContentBlocks(text, attachments);
     this.echoUserMessage(sessionId, blocks);
     const response = await this.requireAgent().request(
@@ -1066,19 +1034,6 @@ export class AgentClient implements Disposable {
     }
     const { sessionUpdate: _, ...call } = mapped;
     return call;
-  }
-
-  /** Neither bridge actually lists its reset command (see `AgentKind.resetCommand`)
-   *  among the real `available_commands_update` it sends, so the composer's
-   *  "/" menu would never suggest it even though `prompt()` above already
-   *  acts on it — patched in here instead of in the webview so the two stay
-   *  impossible to drift apart (same lookup, same source). `some` guard:
-   *  skip adding it if a future bridge version ever does advertise it. */
-  private withResetCommand(commands: AvailableCommand[]): AvailableCommand[] {
-    const reset = this.kind?.resetCommand;
-    return reset && !commands.some(c => c.name === reset.name)
-      ? [...commands, reset]
-      : commands;
   }
 
   cancelPrompt(sessionId: SessionId): void {

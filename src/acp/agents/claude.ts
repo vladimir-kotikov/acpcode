@@ -122,10 +122,6 @@ export const claude: AgentKind = {
     cliDirs: [path.join(os.homedir(), ".claude", "local")],
   },
   permissionsKey: "permissionMode",
-  resetCommand: {
-    name: "clear",
-    description: "Clear conversation history and free up context",
-  },
   mapUpdate: update => sharedToolCall(compactSummaryAsToolCall(update)),
   // AskUserQuestion's form follows each select with a `<key>_custom` box for
   // its "Other" answer.

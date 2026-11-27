@@ -1,7 +1,4 @@
-import type {
-  AvailableCommand,
-  SessionUpdate,
-} from "@agentclientprotocol/sdk/unstable";
+import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import type { Form, FormRequest } from "../forms.ts";
 import { claude } from "./claude.ts";
 import { codex } from "./codex.ts";
@@ -28,10 +25,6 @@ export interface AgentKind {
   /** The key VS Code's native harness for this agent gives its permission
    *  modes, which VS Code renders in a dedicated picker. */
   permissionsKey: string;
-  /** The slash command that drops the conversation so far from the agent's
-   *  context. Bridges don't list it among their commands, and nothing in ACP
-   *  says it ran, so the client adds it and resets the transcript itself. */
-  resetCommand?: AvailableCommand;
   /** An update as it arrives, in terms every agent shares. */
   mapUpdate?: (update: SessionUpdate) => SessionUpdate;
   /** ACP's request for a form, in terms every agent shares; one question per

@@ -57,13 +57,7 @@ export type Action =
   | { type: "draftChanged"; text: string }
   | { type: "attachmentsAdded"; attachments: Attachment[] }
   | { type: "attachmentRemoved"; id: string }
-  | { type: "closed" }
-  // The agent's own history-reset command (e.g. Claude's `/clear`) was just
-  // sent — see AgentClient.prompt's RESET_COMMANDS check. Empties the
-  // transcript client-side since ACP has no update kind that signals this on
-  // its own; `meta`/`availableCommands`/etc. stay untouched, this is still
-  // the same session.
-  | { type: "reset"; sessionId: SessionId };
+  | { type: "closed" };
 
 export interface PendingPermission {
   requestId: string;
@@ -391,11 +385,6 @@ export const reduce = (state: ViewState, action: Action): ViewState =>
       }),
     }))
     .with({ type: "closed" }, () => ({ ...initialState, drafts: new Map() }))
-    .with({ type: "reset" }, action =>
-      action.sessionId === state.meta?.sessionId
-        ? { ...state, blocks: [], statusText: undefined }
-        : state,
-    )
     .exhaustive();
 
 const applySessionUpdate = (blocks: Block[], update: SessionUpdate): Block[] =>
