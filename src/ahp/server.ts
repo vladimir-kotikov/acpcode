@@ -3,6 +3,7 @@ import {
   chatReducer,
   IS_CLIENT_DISPATCHABLE,
   JsonRpcErrorCodes,
+  PathStyle,
   rootReducer,
   sessionReducer,
   type ActionEnvelope,
@@ -284,6 +285,11 @@ export class AhpServer implements Disposable {
       snapshots,
       defaultDirectory: this.defaultDirectory(),
       completionTriggerCharacters: this.hooks.completionTriggerCharacters,
+      // The agents run here, so their paths are this machine's.
+      environment: {
+        pathStyle:
+          process.platform === "win32" ? PathStyle.Windows : PathStyle.Posix,
+      },
     };
   }
 
