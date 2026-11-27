@@ -209,6 +209,24 @@ export async function resolveBridgeVersion(
   return Array.isArray(resolved) ? resolved.at(-1)! : resolved!;
 }
 
+/** Removes the temp dirs of installs that died midway (a crash, a killed
+ *  window). One a day old can't be another process's install in progress. */
+export function sweepStaleTemps(dir: string, maxAgeMs = 24 * 60 * 60 * 1000) {
+  for (const name of fs.readdirSync(dir)) {
+    const tmp = path.join(dir, name);
+    try {
+      if (
+        name.startsWith(".tmp-") &&
+        Date.now() - fs.statSync(tmp).mtimeMs > maxAgeMs
+      ) {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    } catch {
+      // gone already, e.g. another process swept it
+    }
+  }
+}
+
 /** Other processes (windows) may install concurrently: each builds in a temp
  *  dir and renames it into place, so a version dir is always complete. */
 async function install(
@@ -232,8 +250,7 @@ async function install(
   if (!fs.existsSync(target)) {
     report(`Installing ${packageName}@${version}`);
     fs.mkdirSync(dir, { recursive: true });
-    // ponytail: a crash mid-install leaks its .tmp- dir; sweep stale ones if
-    // that ever shows up.
+    sweepStaleTemps(dir);
     const tmp = fs.mkdtempSync(path.join(dir, ".tmp-"));
     try {
       // Optional dependencies are the bridges' bundled agent binaries
