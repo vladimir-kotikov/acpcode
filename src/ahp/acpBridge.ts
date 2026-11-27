@@ -1476,9 +1476,17 @@ export class AcpAgentHost implements Disposable {
       pendingUserText: undefined,
       replaying: false,
       modifiedAt: new Date().toISOString(),
+      title: params.title ?? parent.title,
     };
     this.bind(binding, forked.sessionId);
     this.rememberDirectories(binding);
+    if (params.title) {
+      // The agent titles a fork after its parent; keep the one Chat chose.
+      const title = params.title;
+      void this.withIndex(binding, client =>
+        client.renameSession(binding.sessionId!, title),
+      );
+    }
     this.bindings.set(params.chat, binding);
     this.server.create(params.chat, "chat", this.chatState(binding));
     const loaded = this.ensureLoaded(binding);

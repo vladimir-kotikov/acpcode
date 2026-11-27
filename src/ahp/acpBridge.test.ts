@@ -420,6 +420,30 @@ test("a fork branches at its turn's last agent message and isn't listed", async 
   assert.equal(notified.length, before);
 });
 
+test("a fork created with a title keeps it, here and in the agent's session list", async () => {
+  const { host, hooks, calls, listChanged } = setup();
+  listChanged({ sessions: [row("s1")] });
+  await hooks.materialize(CHAT);
+  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+
+  await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
+    channel: SESSION,
+    chat: "ahp-chat:/fork",
+    source: { kind: ChatSourceKind.Fork, chat: CHAT, turnId: turn.id },
+    title: "Try the other approach",
+  });
+  await waitFor(() => calls.some(c => c.method === "renameSession"));
+
+  assert.equal(
+    (host.server.stateOf("ahp-chat:/fork") as ChatState).title,
+    "Try the other approach",
+  );
+  assert.deepEqual(
+    calls.filter(c => c.method === "renameSession").map(c => c.args),
+    [["fork-1", "Try the other approach"]],
+  );
+});
+
 test("a fork made here is its session's most recently modified chat", async () => {
   const { host, hooks, listChanged } = setup();
   listChanged({
