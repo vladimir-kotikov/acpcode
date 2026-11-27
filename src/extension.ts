@@ -187,12 +187,35 @@ const agentHostPort = (): number =>
   (vscode.env.appName.includes("Insiders") ? 8766 : 8765);
 
 /** Changes with every install, so a reinstall or update restarts the host:
- *  the version alone doesn't change on dev reinstalls. */
+ *  the version alone doesn't change on dev reinstalls. Running from source,
+ *  it also changes with every edit of the host's code. */
 function agentHostBuild(context: vscode.ExtensionContext): string {
   const installed = fs.statSync(
     path.join(context.extensionPath, "package.json"),
   ).mtimeMs;
-  return `${context.extension.packageJSON.version}+${installed}`;
+  const build = `${context.extension.packageJSON.version}+${installed}`;
+  return context.extensionMode === vscode.ExtensionMode.Development
+    ? `${build}+${newestSourceEdit(context.extensionPath)}`
+    : build;
+}
+
+/** When the code the host runs was last edited. */
+// ponytail: `webview/diffText.ts`, which the host also imports, isn't watched.
+function newestSourceEdit(extensionPath: string): number {
+  return Math.max(
+    0,
+    ...["acp", "ahp", "shared"].flatMap(dir => {
+      const root = path.join(extensionPath, "src", dir);
+      try {
+        return fs
+          .readdirSync(root, { recursive: true, encoding: "utf8" })
+          .filter(file => file.endsWith(".ts") && !file.includes(".test"))
+          .map(file => fs.statSync(path.join(root, file)).mtimeMs);
+      } catch {
+        return []; // not a source checkout: the install's mtime still counts
+      }
+    }),
+  );
 }
 
 /** Tells the host about this window, and starts it unless one from this
