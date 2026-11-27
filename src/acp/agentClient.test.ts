@@ -606,6 +606,58 @@ test("optional session methods go only to an agent that advertises them", async 
   );
 });
 
+test("renaming and archiving use ACP's standard methods where the agent advertises them", async t => {
+  /** A client of an agent advertising `agentCapabilities` that answers
+   *  requests with `handle`: ones it doesn't know fail. */
+  const clientOf = async (
+    handle: Parameters<typeof fakeAgent>[1],
+    agentCapabilities: object,
+  ) => {
+    const client = new AgentClient("/", {
+      append: () => undefined,
+      appendLine: () => undefined,
+      dispose: () => undefined,
+    });
+    t.after(() => client.dispose());
+    await client.connect(
+      {
+        name: "fake",
+        kind: "claude",
+        env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+      },
+      fakeAgent(t, handle, agentCapabilities),
+    );
+    return client;
+  };
+  const standard = await clientOf(
+    (message, send) => {
+      if (message.id !== undefined && message.method !== "initialize") {
+        send(
+          message.method!.startsWith("session/")
+            ? { id: message.id, result: {} }
+            : ({ id: message.id, error: { code: -32601 } } as never),
+        );
+      }
+    },
+    { sessionCapabilities: { list: {}, title: {}, archive: {} } },
+  );
+  const legacy = await clientOf((message, send) => {
+    if (message.id !== undefined && message.method !== "initialize") {
+      send(
+        message.method!.startsWith("_session/")
+          ? { id: message.id, result: {} }
+          : ({ id: message.id, error: { code: -32601 } } as never),
+      );
+    }
+  }, {});
+
+  for (const client of [standard, legacy]) {
+    await client.renameSession("s1", "New title");
+    await client.archiveSession("s1", true);
+    await client.archiveSession("s1", false);
+  }
+});
+
 /** What an agent advertising `promptCapabilities` gets for `attachments`. */
 async function promptedWith(
   t: TestContext,

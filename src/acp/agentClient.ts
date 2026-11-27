@@ -627,13 +627,29 @@ export class AgentClient implements Disposable {
     return this.airCapabilities.has("sessionIndex");
   }
 
+  /** ACP's `session/set_title` where the agent advertises it, else the
+   *  session index's `_session/rename`, which it replaces. */
   async renameSession(sessionId: SessionId, title: string): Promise<void> {
-    await this.requireAgent().request("_session/rename", { sessionId, title });
+    await this.requireAgent().request(
+      this.agentCapabilities.sessionCapabilities?.title
+        ? methods.agent.session.setTitle
+        : "_session/rename",
+      { sessionId, title },
+    );
   }
 
+  /** ACP's `session/archive` / `session/unarchive` where the agent advertises
+   *  them, else the session index's `_session/*` ones. */
   async archiveSession(sessionId: SessionId, archived: boolean): Promise<void> {
+    const standard = this.agentCapabilities.sessionCapabilities?.archive;
     await this.requireAgent().request(
-      archived ? "_session/archive" : "_session/unarchive",
+      archived
+        ? standard
+          ? methods.agent.session.archive
+          : "_session/archive"
+        : standard
+          ? methods.agent.session.unarchive
+          : "_session/unarchive",
       { sessionId },
     );
   }
