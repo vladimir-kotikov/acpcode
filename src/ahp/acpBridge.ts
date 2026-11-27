@@ -258,24 +258,48 @@ const directoryUris = (binding: Binding): string[] =>
     dir => pathToFileURL(dir).href,
   );
 
+/** `command` without a leading `cd` into `cwd`, which Claude starts most of
+ *  its commands with. Chat's terminal card shows nothing but the command, so
+ *  this hides the `cd` there too, as VS Code's own Copilot host does. */
+export function withoutCdInto(command: string, cwd: string): string {
+  const match = /^cd ("[^"]*"|'[^']*'|\S+) *(?:&&|;|\r?\n)\s*(\S[\s\S]*)$/.exec(
+    command,
+  );
+  return match &&
+    path.resolve(cwd, match[1].replace(/^(["'])(.*)\1$/, "$2")) ===
+      path.resolve(cwd)
+    ? match[2]
+    : command;
+}
+
 /** A tool call's input as Chat takes it, if the update has one. Chat shows a
  *  terminal tool's card with the input's `command`, labelled with the call's
  *  intention as it was when the card first showed. So a call whose input is
  *  streamed in (the command can come before the intention) becomes one once
- *  its intention is in, or `whole` input is, or it completes. */
+ *  its intention is in, or `whole` input is, or it completes. A command
+ *  starting with a `cd` into `cwd` is shown without it, unless no `cwd` is
+ *  given: one asking for permission is shown as it will run. */
 function inputFields(
   tracking: ToolCallTracking,
   rawInput: unknown,
   whole: boolean,
+  cwd?: string,
 ): { toolInput?: string; _meta?: Record<string, unknown> } {
   if (rawInput === undefined) {
     return {};
   }
-  tracking.command ||=
+  const command =
     tracking.kind === "execute" &&
-    typeof (rawInput as { command?: unknown } | null)?.command === "string";
+    (rawInput as { command?: unknown } | null)?.command;
+  tracking.command ||= typeof command === "string";
   return {
-    toolInput: JSON.stringify(rawInput, null, 2),
+    toolInput: JSON.stringify(
+      typeof command === "string" && cwd !== undefined
+        ? { ...(rawInput as object), command: withoutCdInto(command, cwd) }
+        : rawInput,
+      null,
+      2,
+    ),
     ...((whole || tracking.described || tracking.subagent) &&
       cardMeta(tracking)),
   };
@@ -2979,7 +3003,7 @@ export class AcpAgentHost implements Disposable {
           update.sessionUpdate === "tool_call" ||
           !lane.toolCalls.has(update.toolCallId)
         ) {
-          this.startToolCall(lane, laneTurn, update);
+          this.startToolCall(binding, lane, laneTurn, update);
         }
         this.updateToolCall(binding, lane, laneTurn, update);
         // Its subagent's chat runs from when it's given its task.
@@ -3032,6 +3056,7 @@ export class AcpAgentHost implements Disposable {
    *  call starts out running; a later permission request moves it back to
    *  pending-confirmation (a legal `toolCallReady` transition). */
   private startToolCall(
+    binding: Binding,
     lane: Lane,
     turnId: string,
     call: ToolCallUpdate,
@@ -3059,7 +3084,7 @@ export class AcpAgentHost implements Disposable {
       toolCallId: call.toolCallId,
       invocationMessage: title,
       ...(tracking.described && { intention: title }),
-      ...inputFields(tracking, call.rawInput, true),
+      ...inputFields(tracking, call.rawInput, true, binding.cwd),
       confirmed: ToolCallConfirmationReason.NotNeeded,
     });
     this.setToolContent(lane, turnId, call);
@@ -3229,7 +3254,7 @@ export class AcpAgentHost implements Disposable {
         toolCallId: update.toolCallId,
         invocationMessage: tracking.title,
         ...(tracking.described && { intention: tracking.title }),
-        ...inputFields(tracking, update.rawInput, false),
+        ...inputFields(tracking, update.rawInput, false, binding.cwd),
         confirmed: ToolCallConfirmationReason.NotNeeded,
       });
     }
@@ -3293,7 +3318,7 @@ export class AcpAgentHost implements Disposable {
       turnId,
     ) ?? { lane: binding, turnId };
     if (!lane.toolCalls.has(toolCall.toolCallId)) {
-      this.startToolCall(lane, laneTurn, toolCall);
+      this.startToolCall(binding, lane, laneTurn, toolCall);
     }
     const tracking = lane.toolCalls.get(toolCall.toolCallId)!;
     retitle(tracking, toolCall);

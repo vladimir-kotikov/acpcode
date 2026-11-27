@@ -35,7 +35,7 @@ import type {
 } from "../acp/agentClient.ts";
 import type { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
-import { AcpAgentHost, isPromptTitle } from "./acpBridge.ts";
+import { AcpAgentHost, isPromptTitle, withoutCdInto } from "./acpBridge.ts";
 import { fakeClaude, fakeCodex, waitFor } from "../acp/fakeClaude.test-util.ts";
 import type { AhpServerHooks } from "./server.ts";
 
@@ -1811,6 +1811,14 @@ test("a shell command becomes a terminal once Chat can label it", async () => {
     kind: "execute",
     rawInput: { command: "npm test", cwd: "/w" },
   });
+  // Run in the session's directory, which it says.
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "cd1",
+    title: "npm test",
+    kind: "execute",
+    rawInput: { command: "cd /w && npm test", timeout: 5 },
+  });
   t.replay("draft", {
     sessionUpdate: "tool_call",
     toolCallId: "n1",
@@ -1842,6 +1850,10 @@ test("a shell command becomes a terminal once Chat can label it", async () => {
   assert.deepEqual(toolCall("b1")!._meta, terminal);
   assert.equal(toolCall("b1")!.intention, "Run the tests");
   assert.deepEqual(toolCall("c1")!._meta, terminal);
+  assert.deepEqual(JSON.parse(toolCall("cd1")!.toolInput!), {
+    command: "npm test",
+    timeout: 5,
+  });
   assert.equal(undescribed._meta, undefined);
   assert.deepEqual(toolCall("n1")!._meta, terminal);
   assert.equal(toolCall("d1")!._meta, undefined);
@@ -1863,6 +1875,7 @@ test("a shell command is titled with its intention, not its command line", async
                 _meta?: object;
                 confirmationTitle?: string;
                 pastTenseMessage?: string;
+                toolInput?: string;
               };
             }
           ).toolCall,
@@ -1904,7 +1917,7 @@ test("a shell command is titled with its intention, not its command line", async
       toolCallId: "p1",
       title: "rm -rf build",
       kind: "execute",
-      rawInput: { command: "rm -rf build" },
+      rawInput: { command: "cd /w && rm -rf build" },
       _meta: { acpcode: { intention: "Remove the build" } },
     },
     options: [{ optionId: "ok", name: "Allow", kind: "allow_once" }],
@@ -1922,6 +1935,10 @@ test("a shell command is titled with its intention, not its command line", async
   // What Chat's terminal card is labelled with.
   assert.equal(asked.intention, "Remove the build");
   assert.deepEqual(asked._meta, { toolKind: "terminal" });
+  // What it's asked for runs as it is, `cd` and all.
+  assert.deepEqual(JSON.parse(asked.toolInput!), {
+    command: "cd /w && rm -rf build",
+  });
   assert.equal(call("b1")?.intention, "Run the tests");
   assert.equal(call("i1")?.intention, undefined);
   assert.equal(call("b1")?.pastTenseMessage, "Run the tests");
@@ -3184,6 +3201,19 @@ test("a title is the first prompt's while it's ours or the agent's cut of it", (
   assert.ok(isPromptTitle("I'm exploring  the option", prompt));
   assert.ok(isPromptTitle("I'm exploring the option to ease…", prompt));
   assert.ok(!isPromptTitle("Easing skills installation", prompt));
+});
+
+test("a shell command drops a leading cd into the session's cwd only", () => {
+  const cwd = "/repo";
+
+  assert.equal(withoutCdInto("cd /repo && npm test", cwd), "npm test");
+  assert.equal(withoutCdInto('cd "/repo/"; ls\nwc -l', cwd), "ls\nwc -l");
+  assert.equal(withoutCdInto("cd '/my repo' && ls", "/my repo"), "ls");
+  assert.equal(withoutCdInto("cd /repo/src && ls", cwd), "cd /repo/src && ls");
+  assert.equal(withoutCdInto("cd /repo", cwd), "cd /repo");
+  assert.equal(withoutCdInto("cd . && ls", cwd), "ls");
+  assert.equal(withoutCdInto("cd repo && ls", cwd), "cd repo && ls");
+  assert.equal(withoutCdInto("cd /repo &&  ", cwd), "cd /repo &&  ");
 });
 
 const sessionTitle = (t: { host: AcpAgentHost; draft: string }) =>
