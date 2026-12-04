@@ -301,7 +301,7 @@
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.12.0",
+    "@agentclientprotocol/sdk": "^2.12.1",
     "@microsoft/agent-host-protocol": "^1.1.0",
     "diff": "^8.0.4",
     "ts-pattern": "^5.9.0",
