@@ -12,6 +12,7 @@ import type {
 import {
   ActionType,
   AhpErrorCodes,
+  BackgroundWorkKind,
   ChatInteractivity,
   ChatOriginKind,
   ChatSourceKind,
@@ -112,6 +113,9 @@ interface ToolCallTracking {
   command?: boolean;
   /** It runs a subagent; see `ToolMeta.subagent`. */
   subagent?: { prompt?: string };
+  /** Its subagent runs on past the turn that started it, as the chat's
+   *  background work (see `toBackground`), until it ends. */
+  background?: boolean;
   /** It hands a subagent's report back, which its chat shows as its answer
    *  instead of the call. */
   handback?: { reported?: boolean };
@@ -221,6 +225,9 @@ interface Binding extends Lane {
   /** The chats of the subagents its tool calls ran, by the running call's
    *  id. Chat shows each within that call's card. */
   subagents?: Map<string, Lane>;
+  /** The running turn is one the agent started on its own (see
+   *  `startAgentTurn`). */
+  agentTurn?: boolean;
   /** The running turn's unanswered forms, by input request id. */
   inputs?: Map<string, ElicitationRequestEvent>;
   /** The ACP session's config options, once it's created or loaded. */
@@ -454,6 +461,21 @@ const oldestPending = (
   chat?.queuedMessages?.find(
     message => (message.kind ?? PendingMessageKind.Queued) === kind,
   );
+
+/** The subagent chats with a turn running: their subagent works. */
+const liveSubagents = (binding: Binding): Lane[] =>
+  [...(binding.subagents?.values() ?? [])].filter(lane => lane.turnId);
+
+/** The updates that are the agent's work, which a turn shows. */
+const AGENT_WORK = new Set<SessionUpdate["sessionUpdate"]>([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+]);
+
+/** The message of a turn the agent started on its own. */
+const AGENT_TURN_TEXT = "The agent continued on its own.";
 
 /** VS Code-side attachments → the shape `AgentClient.prompt()` already
  *  knows how to turn into ACP content blocks. */
@@ -947,6 +969,8 @@ export class AcpAgentHost implements Disposable {
         );
         if (target) {
           this.onPermissionRequest(target, request);
+        } else {
+          client.resolvePermission(request.requestId, null); // no chat to ask in
         }
       });
       client.onElicitationRequest(request =>
@@ -1259,7 +1283,11 @@ export class AcpAgentHost implements Disposable {
         (info._meta?.jetbrains as { air?: { state?: unknown } } | undefined)
           ?.air ?? {};
       if (state === "running") {
-        clearTimeout(live?.idleTimer);
+        // Claude's row runs as long as its background subagents do: that
+        // says nothing of the turn.
+        if (live && !liveSubagents(live).length) {
+          clearTimeout(live.idleTimer);
+        }
       } else if (state !== undefined) {
         live?.idle?.();
       }
@@ -1777,6 +1805,8 @@ export class AcpAgentHost implements Disposable {
       binding.turnId ||
       binding.run ||
       binding.loading ||
+      // Closing the session would stop its background subagents.
+      liveSubagents(binding).length ||
       chat?.queuedMessages?.length
     ) {
       binding.unloadWhenIdle = true; // see `idle`
@@ -1795,7 +1825,8 @@ export class AcpAgentHost implements Disposable {
       .finally(() => (binding.closing = undefined));
   }
 
-  /** A turn or load is over: a chat left while it ran is unloaded now. */
+  /** A turn, load or background subagent is over: a chat left while it ran
+   *  is unloaded now. */
   private idle(binding: Binding): void {
     if (binding.unloadWhenIdle) {
       this.unload(binding);
@@ -2453,7 +2484,14 @@ export class AcpAgentHost implements Disposable {
         toAttachments(message),
       );
       run.returned = true;
-      if (!failureTitle && stopReason !== "cancelled") {
+      // With background subagents running, the agent has answered: its row
+      // runs on with them, and what it says once they're done is a turn of
+      // its own (see `startAgentTurn`).
+      if (
+        !failureTitle &&
+        stopReason !== "cancelled" &&
+        !liveSubagents(binding).length
+      ) {
         await this.untilIdle(binding, client);
       }
       if (usage) {
@@ -2609,7 +2647,8 @@ export class AcpAgentHost implements Disposable {
   /** Once the agent took a steering message, the turn so far completes and
    *  the rest of the prompt answers a turn of the message, as with Chat's
    *  own hosts. That waits for the turn's tool calls (`force` aside, at the
-   *  prompt's end): ending a turn cancels its unfinished ones. */
+   *  prompt's end): ending a turn cancels its unfinished ones. Not for its
+   *  subagents, which run on in the background. */
   private promoteSteered(binding: Binding, run: Run, force = false): void {
     const steered = run.steered;
     if (
@@ -2617,12 +2656,16 @@ export class AcpAgentHost implements Disposable {
       binding.run !== run ||
       binding.turnId !== run.turnId ||
       (!force &&
-        [...binding.toolCalls.values()].some(
-          call => call.turnId === run.turnId && call.phase !== "done",
+        [...binding.toolCalls].some(
+          ([id, call]) =>
+            call.turnId === run.turnId &&
+            call.phase !== "done" &&
+            !binding.subagents?.get(id)?.turnId,
         ))
     ) {
       return;
     }
+    this.toBackground(binding, run.turnId);
     run.steered = undefined;
     // The agent still waits on the turn's open forms, which Chat stops
     // asking once the turn ends: asked again in the next, drafts and all.
@@ -2669,12 +2712,17 @@ export class AcpAgentHost implements Disposable {
    *  that finished meanwhile gets an answer after. It's done once its
    *  session's row turns idle (see `onListChanges`), or the turn is
    *  cancelled. With no row saying it still runs, the wait is `idleWaitMs`
-   *  at most; a bridge without a session index isn't waited for. */
+   *  at most; a bridge without a session index isn't waited for, unless
+   *  `always` (a turn the agent started, which may have no row to end it). */
   // ponytail: an idle row that comes before the prompt returns is missed,
   // and the wait runs out instead: it can't be told from one of before the
   // turn.
-  private untilIdle(binding: Binding, client: AgentClient): Promise<void> {
-    if (!this.idleWaitMs || !client.canIndexSessions()) {
+  private untilIdle(
+    binding: Binding,
+    client: AgentClient,
+    always = false,
+  ): Promise<void> {
+    if (!this.idleWaitMs || (!always && !client.canIndexSessions())) {
       return Promise.resolve();
     }
     return new Promise(resolve => {
@@ -2698,6 +2746,9 @@ export class AcpAgentHost implements Disposable {
     if (!turnId || binding.turnId !== turnId) {
       return;
     }
+    if (type === ActionType.ChatTurnComplete && !binding.replaying) {
+      this.toBackground(binding, turnId);
+    }
     this.server.dispatch(binding.chatUri, {
       type,
       turnId,
@@ -2707,7 +2758,9 @@ export class AcpAgentHost implements Disposable {
   }
 
   /** A turn is over, however it ended: a directory change that arrived
-   *  during it can be applied now, and its subagents are done too. */
+   *  during it can be applied now. Its own subagents end with it unless it
+   *  completed; background ones run on until the agent ends them, except on
+   *  a cancel we sent, as the agent ends every subagent then (AIR's draft). */
   private clearTurn(
     binding: Binding,
     ended:
@@ -2715,13 +2768,17 @@ export class AcpAgentHost implements Disposable {
       | ActionType.ChatTurnCancelled = ActionType.ChatTurnCancelled,
     failed = false,
   ): void {
+    const cancelled =
+      ended === ActionType.ChatTurnCancelled && !failed && !!binding.turnId;
     binding.turnId = undefined;
+    binding.agentTurn = false;
     binding.idle?.();
-    // ponytail: background subagents end here too, and their later updates
-    // are dropped: claude-agent-acp 0.101.1 holds the prompt until they hand
-    // back. Keep their chats running if we ever ask for `backgroundSubagents`.
-    for (const lane of binding.subagents?.values() ?? []) {
-      this.endSubagentTurn(binding, lane, ended, failed);
+    const runsOn = ended === ActionType.ChatTurnComplete && !failed;
+    for (const lane of liveSubagents(binding)) {
+      const background = this.inBackground(binding, lane);
+      if (background ? cancelled : !runsOn) {
+        this.endBackground(binding, lane, ended, failed);
+      }
     }
     // Chat can't answer them now; the agent stops waiting.
     for (const { requestId } of binding.inputs?.values() ?? []) {
@@ -2788,6 +2845,31 @@ export class AcpAgentHost implements Disposable {
     return { lane, turnId: this.subagentTurn(binding, lane) };
   }
 
+  /** Whether an update or request is a subagent's, or of a call running
+   *  one: its chat takes it, whether a turn runs here or not. */
+  private ofSubagent(
+    binding: Binding,
+    update: Pick<ToolCallUpdate, "_meta"> & { toolCallId?: string },
+  ): boolean {
+    const id = update.toolCallId;
+    return (
+      !!toolMetaOf(update).parentToolCallId ||
+      (!!id &&
+        (!!binding.subagents?.has(id) ||
+          this.laneHolding(binding, id) !== binding))
+    );
+  }
+
+  /** The agent is still at work in a turn it started: with background
+   *  subagents its row runs on regardless, so a quiet spell ends the turn. */
+  private stillWorking(binding: Binding): void {
+    if (!binding.idle || !this.idleWaitMs || !liveSubagents(binding).length) {
+      return;
+    }
+    clearTimeout(binding.idleTimer);
+    binding.idleTimer = setTimeout(binding.idle, this.idleWaitMs);
+  }
+
   /** The running turn of a subagent's chat, started if there's none. */
   private subagentTurn(binding: Binding, lane: Lane): string {
     if (lane.turnId) {
@@ -2831,6 +2913,164 @@ export class AcpAgentHost implements Disposable {
       lane,
       failed ? SessionStatus.Error : SessionStatus.Idle,
     );
+  }
+
+  /** The card of a call that ran a subagent links to the subagent's chat. */
+  private subagentLink(lane: Lane, tracking: ToolCallTracking) {
+    return {
+      type: ToolResultContentType.Subagent as const,
+      resource: lane.chatUri,
+      title: tracking.title,
+    };
+  }
+
+  /** Moves the subagents still running at the end of turn `turnId` to the
+   *  background: the agent answered without waiting for them. Their cards
+   *  complete (ending the turn would cancel them), and the chat lists them as
+   *  its background work until they end (see `updateToolCall`). */
+  private toBackground(binding: Binding, turnId: string): void {
+    for (const [id, tracking] of binding.toolCalls) {
+      const lane = binding.subagents?.get(id);
+      if (
+        tracking.turnId !== turnId ||
+        tracking.phase === "done" ||
+        !lane?.turnId
+      ) {
+        continue;
+      }
+      tracking.phase = "done";
+      tracking.background = true;
+      this.server.dispatch(binding.chatUri, {
+        type: ActionType.ChatToolCallComplete,
+        turnId,
+        toolCallId: id,
+        ...cardMeta(tracking),
+        result: {
+          // ponytail: AHP has no neutral result; the wording says it isn't done.
+          success: true,
+          pastTenseMessage: `${tracking.title} (in the background)`,
+          content: [
+            ...(tracking.content ?? []),
+            this.subagentLink(lane, tracking),
+          ],
+        },
+      });
+      this.listInBackground(binding, lane, tracking);
+    }
+  }
+
+  private listInBackground(
+    binding: Binding,
+    lane: Lane,
+    tracking: ToolCallTracking,
+  ): void {
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatBackgroundWorkSet,
+      work: {
+        kind: BackgroundWorkKind.Subagent,
+        id: lane.chatUri,
+        label: tracking.title,
+        startedAt: new Date(lane.turnStartedAt).toISOString(),
+        chat: lane.chatUri,
+      },
+    });
+  }
+
+  /** Whether a subagent runs in the background: its call's turn is over, or
+   *  it's a subagent's of one that does. */
+  private inBackground(binding: Binding, lane: Lane): boolean {
+    const holder = this.laneHolding(binding, lane.spawnedBy!);
+    return holder === binding
+      ? !!binding.toolCalls.get(lane.spawnedBy!)?.background
+      : this.inBackground(binding, holder);
+  }
+
+  /** A subagent's work is over: its chat's turn ends, and it's no longer
+   *  background work. */
+  private endBackground(
+    binding: Binding,
+    lane: Lane,
+    type: ActionType.ChatTurnComplete | ActionType.ChatTurnCancelled,
+    failed = false,
+  ): void {
+    this.endSubagentTurn(binding, lane, type, failed);
+    const spawn = binding.toolCalls.get(lane.spawnedBy!);
+    if (spawn?.background) {
+      spawn.background = false;
+      this.server.dispatch(binding.chatUri, {
+        type: ActionType.ChatBackgroundWorkRemoved,
+        id: lane.chatUri,
+      });
+    }
+  }
+
+  /** The agent resumed a subagent whose call is over, e.g. to give it a
+   *  background command's result: its chat runs a turn of the new task, and
+   *  it's background work again. */
+  private resumeSubagent(
+    binding: Binding,
+    lane: Lane,
+    tracking: ToolCallTracking,
+    update: ToolCallUpdate,
+  ): void {
+    if (lane.turnId) {
+      return;
+    }
+    retitle(tracking, update);
+    this.subagentTurn(binding, lane);
+    if (!binding.replaying) {
+      tracking.background = true;
+      this.listInBackground(binding, lane, tracking);
+    }
+  }
+
+  /** A turn for what the agent does on its own, with no prompt of ours
+   *  running: once its prompt returned, e.g. answering a background
+   *  subagent's result. It ends when the agent's row turns idle, or after
+   *  `idleWaitMs` without any of its work and none of its calls running
+   *  or asking. None for a chat something else
+   *  runs, which Chat only watches, nor while a prompt of ours is out: what
+   *  comes then is a cancelled one's tail. */
+  private startAgentTurn(binding: Binding): string | undefined {
+    const client = this.pool.get(binding.agent.name);
+    if (
+      binding.run ||
+      binding.owner ||
+      !binding.sessionId ||
+      !client ||
+      !this.server.has(binding.chatUri)
+    ) {
+      return undefined;
+    }
+    const turnId = randomUUID();
+    this.beginTurn(binding, turnId);
+    binding.agentTurn = true;
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatTurnStarted,
+      turnId,
+      startedAt: new Date().toISOString(),
+      message: {
+        text: AGENT_TURN_TEXT,
+        origin: { kind: MessageKind.SystemNotification },
+      },
+    });
+    // Not while it asks the user something, or a call of it runs.
+    const busy = () =>
+      binding.turnId === turnId &&
+      (!!binding.inputs?.size ||
+        [...binding.toolCalls.values()].some(
+          call => call.turnId === turnId && call.phase !== "done",
+        ));
+    const done = (): Promise<void> =>
+      this.untilIdle(binding, client, true).then(() =>
+        this.idleWaitMs && busy() ? done() : undefined,
+      );
+    void done().then(() => {
+      this.endTurn(binding, ActionType.ChatTurnComplete, turnId);
+      this.runPending(binding);
+      this.idle(binding);
+    });
+    return turnId;
   }
 
   /** Chat reads a subagent's state off its chat's catalog entry. */
@@ -2949,20 +3189,38 @@ export class AcpAgentHost implements Disposable {
         this.startTurn(binding, ""); // agent output before any user message
       }
     }
-    const turnId = binding.turnId;
-    if (!turnId) {
-      // ponytail: activity on this session driven from the webview frontend
-      // isn't mirrored into AHP.
-      return;
+    if (!AGENT_WORK.has(update.sessionUpdate)) {
+      return; // ponytail: plan, usage and mode updates aren't mapped yet.
     }
     if (!binding.replaying && binding.run && !binding.run.prompting) {
       return; // the tail of a cancelled prompt
     }
+    // With no turn running, a subagent's work still goes to its chat, and
+    // the agent's own is a turn it started. (The webview frontend runs its
+    // turns on a connection of its own.)
+    const call = update as {
+      toolCallId?: string;
+      _meta?: ToolCallUpdate["_meta"];
+    };
+    const ofSubagent = this.ofSubagent(binding, call);
+    let turnId = binding.turnId;
+    if (!turnId && !ofSubagent) {
+      if (call.toolCallId && binding.toolCalls.has(call.toolCallId)) {
+        return; // a late report of a call whose turn is over
+      }
+      turnId = this.startAgentTurn(binding);
+      if (!turnId) {
+        return;
+      }
+    }
+    if (binding.agentTurn && !ofSubagent) {
+      this.stillWorking(binding);
+    }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
       case "agent_thought_chunk": {
-        const routed = this.laneOf(binding, update, turnId);
-        if (!routed) {
+        const routed = this.laneOf(binding, update, turnId ?? "");
+        if (!routed?.turnId) {
           return;
         }
         const { lane, turnId: laneTurn } = routed;
@@ -2971,7 +3229,7 @@ export class AcpAgentHost implements Disposable {
           update.sessionUpdate === "agent_message_chunk" &&
           update.messageId
         ) {
-          binding.turnMessages.set(turnId, update.messageId);
+          binding.turnMessages.set(laneTurn, update.messageId);
         }
         if (update.messageId && update.messageId !== lane.messageId) {
           lane.messageId = update.messageId;
@@ -2990,11 +3248,28 @@ export class AcpAgentHost implements Disposable {
       }
       case "tool_call":
       case "tool_call_update": {
-        const routed = this.laneOf(binding, update, turnId);
+        const routed = this.laneOf(binding, update, turnId ?? "");
         if (!routed) {
           return;
         }
         const { lane, turnId: laneTurn } = routed;
+        const tracking = lane.toolCalls.get(update.toolCallId);
+        const spawned =
+          lane === binding
+            ? binding.subagents?.get(update.toolCallId)
+            : undefined;
+        if (spawned && tracking?.phase === "done") {
+          // A call whose subagent outlives it, or is back.
+          if (update.sessionUpdate === "tool_call") {
+            this.resumeSubagent(binding, spawned, tracking, update);
+          } else {
+            this.updateToolCall(binding, lane, laneTurn, update);
+          }
+          return;
+        }
+        if (!laneTurn) {
+          return;
+        }
         if (toolMetaOf(update).handback) {
           this.handBack(binding, lane, laneTurn, update);
           return;
@@ -3017,7 +3292,6 @@ export class AcpAgentHost implements Disposable {
         }
         return;
       }
-      // ponytail: plan, usage and mode updates aren't mapped yet.
     }
   }
 
@@ -3192,16 +3466,29 @@ export class AcpAgentHost implements Disposable {
     update: ToolCallUpdate,
   ): void {
     const tracking = lane.toolCalls.get(update.toolCallId);
+    const spawned = binding.subagents?.get(update.toolCallId);
+    const ended = update.status === "completed" || update.status === "failed";
+    if (tracking?.phase === "done" && spawned?.turnId && ended) {
+      // Its card is over (in the background, or its chat ran on, e.g. after
+      // a truncation): only its chat shows the end.
+      this.endBackground(
+        binding,
+        spawned,
+        ActionType.ChatTurnComplete,
+        update.status === "failed",
+      );
+      this.idle(binding);
+      return;
+    }
     if (!tracking || tracking.phase === "done") {
       return;
     }
     retitle(tracking, update);
-    if (update.status === "completed" || update.status === "failed") {
+    if (ended) {
       tracking.phase = "done";
       const content =
         this.toolContent(lane, tracking, update.content) ?? tracking.content;
       // Its subagent is done: Chat links the card to the subagent's chat.
-      const spawned = binding.subagents?.get(update.toolCallId);
       if (spawned) {
         this.endSubagentTurn(
           binding,
@@ -3220,14 +3507,7 @@ export class AcpAgentHost implements Disposable {
           success: update.status === "completed",
           pastTenseMessage: tracking.title,
           content: spawned
-            ? [
-                ...(content ?? []),
-                {
-                  type: ToolResultContentType.Subagent,
-                  resource: spawned.chatUri,
-                  title: tracking.title,
-                },
-              ]
+            ? [...(content ?? []), this.subagentLink(spawned, tracking)]
             : content,
           ...(update.status === "failed"
             ? {
@@ -3299,24 +3579,26 @@ export class AcpAgentHost implements Disposable {
       options: PermissionOption[];
     },
   ): void {
-    const turnId = binding.turnId;
-    if (!turnId) {
-      return; // the webview frontend owns turns it started
-    }
-    if (binding.run && !binding.run.prompting) {
-      // A cancelled prompt's, sent before the agent saw the cancel.
+    const { toolCall } = request;
+    // With no turn running, a subagent asks in its chat, and the agent in a
+    // turn it started.
+    const turnId =
+      binding.turnId ??
+      (this.ofSubagent(binding, toolCall) ? "" : this.startAgentTurn(binding));
+    // A finished call doesn't ask: one that does is the binding's own.
+    const { lane, turnId: laneTurn } = this.laneOf(
+      binding,
+      toolCall,
+      turnId ?? "",
+    ) ?? { lane: binding, turnId: turnId ?? "" };
+    if (!laneTurn || (binding.run && !binding.run.prompting)) {
+      // Nowhere to ask, or a cancelled prompt's, sent before the agent saw
+      // the cancel: the agent mustn't wait on it.
       this.pool
         .get(binding.agent.name)
         ?.resolvePermission(request.requestId, null);
       return;
     }
-    const { toolCall } = request;
-    // A finished call doesn't ask: one that does is the binding's own.
-    const { lane, turnId: laneTurn } = this.laneOf(
-      binding,
-      toolCall,
-      turnId,
-    ) ?? { lane: binding, turnId };
     if (!lane.toolCalls.has(toolCall.toolCallId)) {
       this.startToolCall(binding, lane, laneTurn, toolCall);
     }
@@ -3352,7 +3634,8 @@ export class AcpAgentHost implements Disposable {
     binding: Binding | undefined,
     request: ElicitationRequestEvent,
   ): void {
-    const turnId = binding?.turnId;
+    // Asked in a turn the agent started if none runs.
+    const turnId = binding && (binding.turnId ?? this.startAgentTurn(binding));
     // None to show it in, or a cancelled prompt's.
     if (!binding || !turnId || (binding.run && !binding.run.prompting)) {
       client.resolveElicitation(request.requestId, { action: "cancel" });

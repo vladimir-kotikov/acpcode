@@ -138,6 +138,12 @@ const SUBAGENT_WORK = new Set([
   "plan",
 ]);
 
+/** The call that runs a subagent, from its session's id: Claude resumes a
+ *  finished subagent (a background one's result arriving) in a session of
+ *  its own, `<id>:generation:<n>`, which is still the same subagent. */
+const subagentCall = (sessionId: string) =>
+  sessionId.replace(/:generation:\d+$/, "");
+
 /** claude-agent-acp runs each subagent in a session of its own (AIR's
  *  `nativeSubagentSessions`), which we fold back into its root session
  *  before the SDK, which doesn't know AIR's draft, reads it: its launch,
@@ -163,7 +169,9 @@ function foldSubagent(
   // A subagent's subagent runs from a call of its parent's.
   const under = (call: Record<string, unknown>, meta: ToolMeta = {}) => {
     const parent =
-      rootSessionId === sessionId ? {} : { parentToolCallId: sessionId };
+      rootSessionId === sessionId
+        ? {}
+        : { parentToolCallId: subagentCall(sessionId) };
     const _meta = call._meta as Record<string, unknown> | undefined;
     return {
       ...call,
@@ -194,7 +202,7 @@ function foldSubagent(
       update: under(
         {
           sessionUpdate: "tool_call",
-          toolCallId: spawned,
+          toolCallId: subagentCall(spawned),
           title: text(update.name) ?? "Subagent",
           kind: "think",
           status: "in_progress",
@@ -211,7 +219,7 @@ function foldSubagent(
     return folded({
       update: under({
         sessionUpdate: "tool_call_update",
-        toolCallId: spawned,
+        toolCallId: subagentCall(spawned),
         // ponytail: a cancelled or lost subagent shows as failed.
         status: update.state === "completed" ? "completed" : "failed",
       }),
@@ -529,11 +537,15 @@ export class AgentClient implements Disposable {
                 // ahead of answering (which also waits for Claude to start).
                 // nativeSubagentSessions: each subagent runs in a session of
                 // its own, replayed with its parent's (see `foldSubagent`).
+                // backgroundSubagents: a prompt returns at the agent's answer
+                // while its background subagents run on, instead of after
+                // them; their work comes after it.
                 capabilities: [
                   "sessionFailure",
                   "sessionIndex",
                   "loadReplayEnd",
                   "nativeSubagentSessions",
+                  "backgroundSubagents",
                 ],
               },
             },

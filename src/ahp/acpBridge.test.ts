@@ -2161,20 +2161,110 @@ test("a form is declined when Chat declines it, and cancelled when the turn is s
   ]);
 });
 
-test("a form with no turn of this host's to show it in is cancelled", async () => {
+/** Stops a turn the agent started, which a test leaves asking. */
+const stopAgentTurn = (t: ReturnType<typeof setup>, chat: string) => {
+  const turn = (t.host.server.stateOf(chat) as ChatState | undefined)
+    ?.activeTurn;
+  if (turn) {
+    t.clientAction(chat, {
+      type: ActionType.ChatTurnCancelled,
+      turnId: turn.id,
+      duration: 0,
+    } as StateAction);
+  }
+};
+
+test("a form asked with no turn running is asked in a turn the agent started", async ctx => {
+  const t = setup();
+  t.host.idleWaitMs = 1_000;
+  await (t.hooks.handlers.createSession as (p: unknown) => Promise<null>)({
+    channel: "ahp-session:/acp-claude/draft",
+    provider: "acp-claude",
+  });
+  const chat = (
+    t.host.server.stateOf("ahp-session:/acp-claude/draft") as SessionState
+  ).defaultChat!;
+  ctx.after(() => stopAgentTurn(t, chat));
+
+  t.askForm(form("elicit-1"));
+
+  const turn = (t.host.server.stateOf(chat) as ChatState).activeTurn;
+  assert.equal(turn?.message.origin?.kind, "systemNotification");
+  assert.equal(turn?.responseParts.at(-1)?.kind, ResponsePartKind.InputRequest);
+  assert.deepEqual(elicitationsResolved(t.calls), []);
+});
+
+test("a form of a session with no chat here is cancelled", async () => {
   const t = setup();
   await (t.hooks.handlers.createSession as (p: unknown) => Promise<null>)({
     channel: "ahp-session:/acp-claude/draft",
     provider: "acp-claude",
   });
 
-  t.askForm(form("elicit-1"));
-  t.askForm({ ...form("elicit-2"), sessionId: "unknown" });
+  t.askForm({ ...form("elicit-1"), sessionId: "unknown" });
 
   assert.deepEqual(elicitationsResolved(t.calls), [
     ["elicit-1", { action: "cancel" }],
-    ["elicit-2", { action: "cancel" }],
   ]);
+});
+
+test("a turn the agent started stays open while it asks permission, and ends once answered", async ctx => {
+  const t = await withRunningTurn();
+  t.endPrompt();
+  await settle();
+  t.host.idleWaitMs = 20;
+  ctx.after(() => stopAgentTurn(t, t.chat));
+
+  t.askPermission({
+    sessionId: "draft",
+    requestId: "perm-1",
+    toolCall: { toolCallId: "e1", title: "Edit a.ts" },
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  });
+  const turn = t.state().activeTurn!.id;
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const openWhileAsking = t.state().activeTurn?.id;
+  t.clientAction(t.chat, {
+    type: ActionType.ChatToolCallConfirmed,
+    turnId: turn,
+    toolCallId: "e1",
+    approved: true,
+  } as StateAction);
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "e1",
+    status: "completed",
+  });
+
+  assert.equal(openWhileAsking, turn);
+  await waitFor(() => !t.state().activeTurn, 500);
+});
+
+test("a turn the agent started stays open while a call of it runs", async ctx => {
+  const t = await withRunningTurn();
+  t.endPrompt();
+  await settle();
+  t.host.idleWaitMs = 20;
+  ctx.after(() => stopAgentTurn(t, t.chat));
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "b1",
+    title: "Build",
+    kind: "execute",
+    status: "in_progress",
+  });
+  const turn = t.state().activeTurn!.id;
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const openWhileRunning = t.state().activeTurn?.id;
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "b1",
+    status: "completed",
+  });
+
+  assert.equal(openWhileRunning, turn);
+  await waitFor(() => !t.state().activeTurn, 500);
 });
 
 test("a shell command's card shows its output, not text repeating its intention", async () => {
@@ -2488,8 +2578,387 @@ test("a hand-back that names no subagent shows nowhere", async () => {
   assert.deepEqual(t.state().activeTurn!.responseParts, []);
 });
 
-test("a subagent still running when its turn completes or fails ends with it", async () => {
+test("a subagent still running when its turn completes moves to the background, which its card says", async () => {
   const t = await withSubagent();
+  t.pend(PendingMessageKind.Queued, "q1", "meanwhile");
+
+  t.endPrompt();
+  await settle();
+
+  const [spawn] = t.toolCallsOf(t.state().turns[0]);
+  assert.deepEqual(
+    spawn.status === ToolCallStatus.Completed
+      ? [spawn.success, spawn.pastTenseMessage, spawn.content]
+      : spawn.status,
+    [
+      true,
+      "Find the config (in the background)",
+      [
+        {
+          type: "subagent",
+          resource: t.subagentChat,
+          title: "Find the config",
+        },
+      ],
+    ],
+  );
+  assert.deepEqual(
+    t.state().backgroundWork?.map(w => [w.kind, w.id, w.label]),
+    [["subagent", t.subagentChat, "Find the config"]],
+  );
+  assert.equal(t.state().activeTurn?.message.text, "meanwhile");
+});
+
+test("a background subagent's work goes to its chat, until it ends and leaves the background", async () => {
+  const t = await withSubagent();
+  t.pend(PendingMessageKind.Queued, "q1", "meanwhile");
+  t.endPrompt();
+  await settle();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "r1",
+    title: "Read a.ts",
+    kind: "read",
+    _meta: { acpcode: { parentToolCallId: "a1" } },
+  });
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+
+  const [turn] = t.subagentState()!.turns;
+  assert.deepEqual(
+    t.toolCallsOf(turn).map(c => c.toolCallId),
+    ["r1"],
+  );
+  assert.equal(turn.state, TurnState.Complete);
+  assert.deepEqual(t.state().backgroundWork, []);
+  assert.equal(t.catalogEntry()?.status, SessionStatus.Idle);
+  // The running turn shows none of it.
+  assert.deepEqual(t.state().activeTurn?.responseParts, []);
+});
+
+test("a subagent the agent resumes once its call is over runs again in the background", async () => {
+  const t = await withSubagent();
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  t.endPrompt();
+  await settle();
+
+  // e.g. Claude giving it a background command's result.
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "a1",
+    title: "Find the config",
+    kind: "think",
+    status: "in_progress",
+    _meta: {
+      acpcode: { toolName: "Agent", subagent: { prompt: "It finished" } },
+    },
+  });
+  const resumed = {
+    turn: t.subagentState()!.activeTurn?.message.text,
+    background: t.state().backgroundWork?.map(w => w.id),
+    parentTurn: t.state().activeTurn,
+  };
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+
+  assert.deepEqual(resumed, {
+    turn: "It finished",
+    background: [t.subagentChat],
+    parentTurn: undefined,
+  });
+  assert.deepEqual(
+    t.subagentState()!.turns.map(turn => turn.state),
+    [TurnState.Complete, TurnState.Complete],
+  );
+  assert.deepEqual(t.state().backgroundWork, []);
+  assert.equal(t.state().turns.length, 1);
+});
+
+test("a background subagent's permission request is asked in its chat; one with nowhere to go isn't left waiting", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+
+  t.askPermission({
+    sessionId: "draft",
+    requestId: "perm-1",
+    toolCall: {
+      toolCallId: "e1",
+      title: "Edit a.ts",
+      _meta: { acpcode: { parentToolCallId: "a1" } },
+    },
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  });
+  t.askPermission({
+    sessionId: "unknown",
+    requestId: "perm-2",
+    toolCall: { toolCallId: "x1", title: "Edit b.ts" },
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  });
+
+  assert.equal(
+    t.toolCallsOf(t.subagentState()!.activeTurn!)[0]?.status,
+    ToolCallStatus.PendingConfirmation,
+  );
+  assert.equal(t.state().activeTurn, undefined);
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "resolvePermission").map(c => c.args),
+    [["perm-2", null]],
+  );
+});
+
+test("what the agent does after its prompt returned is a turn of its own, until its row turns idle", async () => {
+  const t = await withRunningTurn();
+  t.host.idleWaitMs = 1_000;
+  t.endPrompt();
+  await settle();
+  t.listChanged({ sessions: [indexedRow("draft", { state: "idle" })] });
+  await settle();
+
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "The subagent found X." },
+  });
+  t.pend(PendingMessageKind.Queued, "q1", "thanks");
+  await settle();
+  const agentTurn = t.state().activeTurn;
+  t.listChanged({ sessions: [indexedRow("draft", { state: "idle" })] });
+  await settle();
+
+  assert.deepEqual(
+    {
+      origin: agentTurn?.message.origin?.kind,
+      parts: agentTurn?.responseParts.map(p =>
+        p.kind === ResponsePartKind.Markdown ? p.content : p.kind,
+      ),
+    },
+    { origin: "systemNotification", parts: ["The subagent found X."] },
+  );
+  assert.equal(t.state().turns.at(-1)?.id, agentTurn?.id);
+  assert.equal(t.state().activeTurn?.message.text, "thanks");
+});
+
+test("a turn the agent started ends after a quiet spell while background subagents keep its row running", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+  t.host.idleWaitMs = 20;
+
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "Still waiting on it." },
+  });
+  t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
+  const started = t.state().activeTurn?.message.origin?.kind;
+
+  await waitFor(() => !t.state().activeTurn, 500);
+  assert.equal(started, "systemNotification");
+  assert.equal(t.subagentState()!.activeTurn?.message.text, "Look for X");
+});
+
+test("a late report of a call whose turn is over starts no turn", async () => {
+  const t = await withRunningTurn();
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "r1",
+    title: "Read a.ts",
+    kind: "read",
+    status: "completed",
+  });
+  t.endPrompt();
+  await settle();
+
+  // e.g. Claude's PostToolUse hook, which can come after the result.
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "r1",
+    status: "completed",
+  });
+
+  assert.equal(t.state().activeTurn, undefined);
+  assert.equal(t.state().turns.length, 1);
+});
+
+test("a steering message the agent takes while its subagent runs starts its turn at once", async () => {
+  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "a1",
+    title: "Find the config",
+    kind: "think",
+    status: "in_progress",
+    _meta: { acpcode: { subagent: { prompt: "Look for X" } } },
+  });
+
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  await settle();
+
+  assert.equal(t.state().activeTurn?.message.text, "also this");
+  assert.deepEqual(
+    t.state().backgroundWork?.map(w => w.id),
+    [`${t.chat}/subagent/a1`],
+  );
+});
+
+test("cancelling a turn ends the background subagents too, as the agent does", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t2",
+    startedAt: new Date().toISOString(),
+    message: { text: "again" },
+  } as StateAction);
+  await settle();
+  const before = {
+    running: !!t.subagentState()!.activeTurn,
+    background: t.state().backgroundWork?.length,
+  };
+
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnCancelled,
+    turnId: "t2",
+    duration: 0,
+  } as StateAction);
+
+  assert.deepEqual(before, { running: true, background: 1 });
+  assert.equal(t.subagentState()!.activeTurn, undefined);
+  assert.deepEqual(t.state().backgroundWork, []);
+});
+
+test("a background subagent runs on through a truncation or a failed turn, which send the agent no cancel", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+
+  t.clientAction(t.chat, { type: ActionType.ChatTruncated } as StateAction);
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t2",
+    startedAt: new Date().toISOString(),
+    message: { text: "again" },
+  } as StateAction);
+  await settle();
+  t.endPrompt("end_turn", undefined, "Out of credits");
+  await settle();
+
+  assert.equal(t.state().turns.at(-1)?.state, TurnState.Error);
+  assert.ok(t.subagentState()!.activeTurn);
+  assert.equal(t.state().backgroundWork?.length, 1);
+  assert.equal(t.calls.filter(c => c.method === "cancelPrompt").length, 0);
+});
+
+test("a background subagent that fails shows the failure in its chat and leaves the background", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "failed",
+  });
+
+  assert.equal(t.catalogEntry()?.status, SessionStatus.Error);
+  assert.equal(t.subagentState()!.turns[0].state, TurnState.Complete);
+  assert.deepEqual(t.state().backgroundWork, []);
+});
+
+test("what a cancelled prompt still sends starts no turn of the agent's own", async () => {
+  const t = await withRunningTurn();
+  t.host.idleWaitMs = 1_000;
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnCancelled,
+    turnId: "t1",
+    duration: 0,
+  } as StateAction);
+
+  // Before the agent saw the cancel.
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "And then" },
+  });
+  t.askPermission({
+    sessionId: "draft",
+    requestId: "perm-1",
+    toolCall: { toolCallId: "e1", title: "Edit a.ts" },
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  });
+
+  assert.equal(t.state().activeTurn, undefined);
+  assert.equal(t.state().turns.length, 1);
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "resolvePermission").map(c => c.args),
+    [["perm-1", null]],
+  );
+  t.endPrompt("cancelled");
+});
+
+test("a subagent whose chat ran on after its turn was cut still ends", async () => {
+  const t = await withSubagent();
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  t.endPrompt();
+  await settle();
+
+  // e.g. its own text after a truncation ended its chat's turn here.
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "One more thing." },
+    _meta: { acpcode: { parentToolCallId: "a1" } },
+  });
+  const reopened = !!t.subagentState()!.activeTurn;
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+
+  assert.equal(reopened, true);
+  assert.equal(t.subagentState()!.activeTurn, undefined);
+  assert.equal(t.catalogEntry()?.status, SessionStatus.Idle);
+});
+
+test("a chat Chat stopped showing stays loaded while its background subagent runs", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+
+  t.hooks.unsubscribed?.(t.chat);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const closedWhileRunning = closed(t.calls).length;
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  await waitFor(() => closed(t.calls).length > 0);
+
+  assert.equal(closedWhileRunning, 0);
+});
+
+test("a subagent still running when its turn fails ends with it", async () => {
+  const t = await withSubagent();
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
   t.endPrompt();
   await settle();
   // The next turn's subagent fails with it.
@@ -2776,6 +3245,11 @@ test("a subagent's chat goes with its chat's unload, and isn't looked up again",
     toolCallId: "e1",
     title: "Edit a.ts",
     _meta: { acpcode: { parentToolCallId: "a1" } },
+  });
+  t.replay("s1", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
   });
   t.endPrompt();
   await settle();

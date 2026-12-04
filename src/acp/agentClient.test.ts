@@ -275,6 +275,78 @@ test("each subagent's session folds into its root's, its launch the call that ru
   ]);
 });
 
+test("a subagent Claude resumes in a session of a new generation is still the call that ran it", async t => {
+  // claude-agent-acp 0.113.0 resumes a finished subagent as `<id>:generation:<n>`.
+  const entryPoint = fakeAgent(t, (message, send) => {
+    const update = (sessionId: string, update: object) =>
+      send({ method: "session/update", params: { sessionId, update } });
+    if (message.method === "session/prompt") {
+      update("s1", {
+        sessionUpdate: "subagent_spawned",
+        subagentSessionId: "c1",
+        name: "Run c1",
+        prompt: "Look for X",
+      });
+      update("s1", {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "c1",
+        state: "completed",
+      });
+      update("s1", {
+        sessionUpdate: "subagent_spawned",
+        subagentSessionId: "c1:generation:2",
+        name: "Run c1",
+        prompt: "It finished",
+      });
+      update("c1:generation:2", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Found X." },
+      });
+      update("s1", {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "c1:generation:2",
+        state: "completed",
+      });
+      send({ id: message.id, result: { stopReason: "end_turn" } });
+    }
+  });
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  const seen: object[] = [];
+  client.onSessionUpdate(({ sessionId, update }) => {
+    const { parentToolCallId, subagent } = toolMetaOf(update);
+    seen.push({
+      sessionId,
+      kind: update.sessionUpdate,
+      ...("toolCallId" in update && { id: update.toolCallId }),
+      ...(parentToolCallId && { parent: parentToolCallId }),
+      ...(subagent && { task: subagent.prompt }),
+    });
+  });
+
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    entryPoint,
+  );
+  await client.prompt("s1", "hi");
+
+  assert.deepEqual(seen.slice(1), [
+    { sessionId: "s1", kind: "tool_call", id: "c1", task: "Look for X" },
+    { sessionId: "s1", kind: "tool_call_update", id: "c1" },
+    { sessionId: "s1", kind: "tool_call", id: "c1", task: "It finished" },
+    { sessionId: "s1", kind: "agent_message_chunk", parent: "c1" },
+    { sessionId: "s1", kind: "tool_call_update", id: "c1" },
+  ]);
+});
+
 test("cancelling a prompt answers its session's pending permission request as cancelled", async t => {
   // Asks permission on every prompt, then reports the answer it got as a
   // message chunk and ends the turn.
