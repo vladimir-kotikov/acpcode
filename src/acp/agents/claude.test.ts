@@ -39,6 +39,68 @@ test("AskUserQuestion's select and its Other box are one question", () => {
   );
 });
 
+// What claude-agent-acp 0.101.1 sends for a question: a select titled with
+// its header, followed by its Other box.
+const select = {
+  type: "string",
+  title: "Database",
+  oneOf: [{ const: "Postgres", title: "Postgres" }],
+} as const;
+const other = { type: "string", title: "Other" } as const;
+
+test("a lone question keeps the form's message as its text", () => {
+  // For one question, its text is the form's message.
+  const form = claude.formOf!({
+    message: "Which database should we use?",
+    requestedSchema: {
+      type: "object",
+      properties: { question_0: select, question_0_custom: other },
+    },
+  });
+
+  assert.deepEqual(form.questions, [
+    {
+      key: "question_0",
+      property: { ...select, description: "Which database should we use?" },
+      required: false,
+      freeText: "question_0_custom",
+    },
+  ]);
+});
+
+test("a lone question with a text of its own keeps it", () => {
+  const form = claude.formOf!({
+    message: "Questions",
+    requestedSchema: {
+      type: "object",
+      properties: { question_0: { ...select, description: "Pick one" } },
+    },
+  });
+
+  assert.equal(form.questions[0].property.description, "Pick one");
+});
+
+test("questions asked together keep their own texts", () => {
+  // For several questions, each carries its text.
+  const form = claude.formOf!({
+    message: "Please answer the following questions.",
+    requestedSchema: {
+      type: "object",
+      properties: {
+        question_0: { ...select, description: "Which database?" },
+        question_0_custom: other,
+        question_1: { ...select, title: "Cache" },
+        question_1_custom: other,
+      },
+    },
+  });
+
+  assert.deepEqual(
+    form.questions.map(q => q.property.description),
+    ["Which database?", undefined],
+  );
+});
+
 const metaOf = (update: SessionUpdate) =>
   update.sessionUpdate === "tool_call" ||
   update.sessionUpdate === "tool_call_update"

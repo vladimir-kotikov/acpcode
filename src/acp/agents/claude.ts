@@ -203,8 +203,28 @@ export const claude: AgentKind = {
   mapUpdate: update => sharedToolCall(compactSummaryAsToolCall(update)),
   // AskUserQuestion's form follows each select with a `<key>_custom` box for
   // its "Other" answer.
-  formOf: request =>
-    withFreeText(plainForm(request), select => `${select.key}_custom`),
+  formOf: request => {
+    const form = withFreeText(
+      plainForm(request),
+      select => `${select.key}_custom`,
+    );
+    // A lone question without a text of its own (AskUserQuestion's, a declined
+    // request's retry, an MCP server's one field) is asked by the form's
+    // message, which Chat stops showing once it's answered: the question
+    // keeps it as its own.
+    const [only, ...rest] = form.questions;
+    return only && !rest.length && !only.property.description
+      ? {
+          ...form,
+          questions: [
+            {
+              ...only,
+              property: { ...only.property, description: form.message },
+            },
+          ],
+        }
+      : form;
+  },
   sessionOwner,
   removeJob: removeClaudeJob,
   modelCalls: {
