@@ -270,6 +270,85 @@ export type SteeringResponse =
   | { outcome: "promptRequired"; reason: "noRunningTurn" }
   | { outcome: "failed" };
 
+/** The output a call's `rawOutput` holds that its content doesn't: codex's
+ *  command output and MCP tool results (or errors). Not any other `rawOutput` — Claude's
+ *  repeats what its content shows, or says less (an edit's diff stays). */
+function rawOutputText(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object") {
+    return undefined;
+  }
+  const {
+    formatted_output: output,
+    result,
+    error,
+  } = raw as Record<string, unknown>;
+  if (typeof output === "string") {
+    return output || undefined;
+  }
+  const blocks = (result as { content?: unknown } | null | undefined)?.content;
+  const text = Array.isArray(blocks)
+    ? blocks
+        .flatMap(block => (typeof block?.text === "string" ? [block.text] : []))
+        .join("\n")
+    : "";
+  const message = (error as { message?: unknown } | null | undefined)?.message;
+  return text || (typeof message === "string" && message) || undefined;
+}
+
+/** A `_meta` delta's chunk: `{ data }`. */
+const deltaData = (delta: unknown): string | undefined => {
+  const data = (delta as { data?: unknown } | null | undefined)?.data;
+  return typeof data === "string" ? data : undefined;
+};
+
+/** A call's update with its output as plain text content every consumer
+ *  shows: its `_meta.terminal_output_delta` chunks (codex's command output),
+ *  else its `rawOutput`, else its `_meta.mcp_output_delta` progress (what a
+ *  codex MCP tool says while it runs, until its result). `toolOutput` holds
+ *  each running call's output so far, keyed by session and call: an update
+ *  carries only its own chunk. */
+export function normalizeToolCallOutput<T extends ToolCallUpdate>(
+  sessionId: SessionId,
+  update: T,
+  toolOutput: Map<string, string>,
+): T {
+  const key = JSON.stringify([sessionId, update.toolCallId]);
+  const progressKey = JSON.stringify([sessionId, update.toolCallId, "mcp"]);
+  const meta = update._meta as Record<string, unknown> | null | undefined;
+  let terminal = toolOutput.get(key);
+  const chunk = deltaData(meta?.terminal_output_delta);
+  if (chunk !== undefined) {
+    terminal = (terminal ?? "") + chunk;
+    toolOutput.set(key, terminal);
+  }
+  let progress = toolOutput.get(progressKey);
+  const line = deltaData(meta?.mcp_output_delta);
+  if (line) {
+    progress = progress ? `${progress}\n${line}` : line;
+    toolOutput.set(progressKey, progress);
+  }
+
+  const shown = update.content?.some(item => item.type === "content");
+  const text =
+    terminal ??
+    (shown ? undefined : (rawOutputText(update.rawOutput) ?? progress));
+  // ponytail: each chunk resends the whole output so far, O(n²) for a long
+  // log in small chunks; batch chunks per tick if big outputs lag.
+  const content: T["content"] =
+    text === undefined
+      ? update.content
+      : [
+          ...(update.content ?? []).filter(item => item.type !== "terminal"),
+          { type: "content", content: { type: "text", text } },
+        ];
+
+  if (update.status === "completed" || update.status === "failed") {
+    toolOutput.delete(key);
+    toolOutput.delete(progressKey);
+  }
+  return content === update.content ? update : { ...update, content };
+}
+
 /** `RequestError`'s `message` is often just the generic JSON-RPC category
  *  (e.g. "Internal error") — the agent-specific detail, when present, is in
  *  `.data`, which `String(err)` drops entirely. An *uncaught* exception in the
@@ -302,6 +381,11 @@ const isTextual = (mimeType: string | undefined): boolean =>
  *  chat webview) subscribe to its events rather than the client knowing
  *  about any particular UI's message shape. */
 export class AgentClient implements Disposable {
+  /** See `normalizeToolCallOutput`.
+   *  ponytail: a call that never ends (agent crash, disconnect) keeps its
+   *  output here, as `compactions` keeps theirs; clear both in
+   *  `disconnectChild` if a long-lived client grows. */
+  private readonly toolOutput = new Map<string, string>();
   private child?: ChildProcessWithoutNullStreams;
   private agent?: ClientContext;
   // Set in `connect()`.
@@ -467,7 +551,16 @@ export class AgentClient implements Disposable {
         ctx => this.sessionListChangesEmitter.fire(ctx.params),
       )
       .onNotification(methods.client.session.update, ctx => {
-        const { sessionId, update } = ctx.params;
+        const { sessionId } = ctx.params;
+        const update =
+          ctx.params.update.sessionUpdate === "tool_call" ||
+          ctx.params.update.sessionUpdate === "tool_call_update"
+            ? normalizeToolCallOutput(
+                sessionId,
+                ctx.params.update,
+                this.toolOutput,
+              )
+            : ctx.params.update;
         this.sessionUpdateEmitter.fire({
           sessionId,
           update:
@@ -527,6 +620,7 @@ export class AgentClient implements Disposable {
           session: { compaction: {} },
           ...(this.elicitation && { elicitation: { form: {} } }),
           _meta: {
+            terminal_output_delta: true,
             jetbrains: {
               air: {
                 version: 1,

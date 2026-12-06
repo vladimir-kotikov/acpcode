@@ -6,6 +6,7 @@ import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import {
   AgentClient,
   type ElicitationRequestEvent,
+  normalizeToolCallOutput,
   type SteeringResponse,
 } from "./agentClient.ts";
 import { fakeAgent } from "./fakeAgent.test-util.ts";
@@ -1024,5 +1025,270 @@ test("a replayed compaction summary shows as the Compact conversation tool call"
       "completed",
       [{ type: "content", content: { type: "text", text: summary } }],
     ],
+  ]);
+});
+
+test("terminal output deltas accumulate as standard tool text", () => {
+  const output = new Map<string, string>();
+  const first: ToolCallUpdate = {
+    toolCallId: "call-1",
+    _meta: { terminal_output_delta: { terminal_id: "term-1", data: "hello " } },
+  };
+  const second: ToolCallUpdate = {
+    toolCallId: "call-1",
+    _meta: { terminal_output_delta: { terminal_id: "term-1", data: "world" } },
+  };
+  const completion: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+  };
+
+  const firstResult = normalizeToolCallOutput("session-1", first, output);
+  const secondResult = normalizeToolCallOutput("session-1", second, output);
+  const completionResult = normalizeToolCallOutput(
+    "session-1",
+    completion,
+    output,
+  );
+
+  assert.deepEqual(firstResult.content, [
+    { type: "content", content: { type: "text", text: "hello " } },
+  ]);
+  assert.deepEqual(secondResult.content, [
+    { type: "content", content: { type: "text", text: "hello world" } },
+  ]);
+  assert.deepEqual(completionResult.content, [
+    { type: "content", content: { type: "text", text: "hello world" } },
+  ]);
+  assert.equal(output.size, 0);
+});
+
+test("codex's command output shows when no terminal deltas were sent", () => {
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+    rawOutput: { formatted_output: "command result", exit_code: 0 },
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.deepEqual(normalized.content, [
+    { type: "content", content: { type: "text", text: "command result" } },
+  ]);
+});
+
+test("an MCP tool's result text shows as its output", () => {
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+    rawOutput: {
+      result: { content: [{ type: "text", text: "found 3 issues" }] },
+      error: null,
+    },
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.deepEqual(normalized.content, [
+    { type: "content", content: { type: "text", text: "found 3 issues" } },
+  ]);
+});
+
+test("a command without output keeps its content as is", () => {
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+    content: [{ type: "terminal", terminalId: "call-1" }],
+    rawOutput: { formatted_output: "", exit_code: 0 },
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.equal(normalized, update);
+});
+
+test("claude's raw tool result doesn't replace what its call shows", () => {
+  // Claude's Edit ends without content; its diff came with the call.
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+    rawOutput: "The file /a.ts has been updated successfully.",
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.equal(normalized, update);
+});
+
+test("same tool call ID in different sessions keeps output separate", () => {
+  const output = new Map<string, string>();
+  const sessionOneUpdate: ToolCallUpdate = {
+    toolCallId: "call-1",
+    _meta: { terminal_output_delta: { data: "one" } },
+  };
+  const sessionTwoUpdate: ToolCallUpdate = {
+    toolCallId: "call-1",
+    _meta: { terminal_output_delta: { data: "two" } },
+  };
+
+  const sessionOne = normalizeToolCallOutput(
+    "session-1",
+    sessionOneUpdate,
+    output,
+  );
+  const sessionTwo = normalizeToolCallOutput(
+    "session-2",
+    sessionTwoUpdate,
+    output,
+  );
+
+  assert.deepEqual(sessionOne.content, [
+    { type: "content", content: { type: "text", text: "one" } },
+  ]);
+  assert.deepEqual(sessionTwo.content, [
+    { type: "content", content: { type: "text", text: "two" } },
+  ]);
+});
+
+test("terminal output replaces the call's terminal placeholder", () => {
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    content: [{ type: "terminal", terminalId: "call-1" }],
+    _meta: { terminal_output_delta: { data: "building" } },
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.deepEqual(normalized.content, [
+    { type: "content", content: { type: "text", text: "building" } },
+  ]);
+});
+
+test("a failed call's output ends with it", () => {
+  const output = new Map<string, string>();
+  const chunk = (data: string): ToolCallUpdate => ({
+    toolCallId: "call-1",
+    _meta: { terminal_output_delta: { data } },
+  });
+  normalizeToolCallOutput("session-1", chunk("old"), output);
+
+  normalizeToolCallOutput(
+    "session-1",
+    { toolCallId: "call-1", status: "failed" },
+    output,
+  );
+  const rerun = normalizeToolCallOutput("session-1", chunk("new"), output);
+
+  assert.deepEqual(rerun.content, [
+    { type: "content", content: { type: "text", text: "new" } },
+  ]);
+});
+
+test("the agent's streamed command output reaches session subscribers", async t => {
+  const entryPoint = fakeAgent(t, (message, send) => {
+    if (message.method !== "session/prompt") {
+      return;
+    }
+    const update = (update: unknown) =>
+      send({ method: "session/update", params: { sessionId: "s1", update } });
+    update({
+      sessionUpdate: "tool_call",
+      toolCallId: "c1",
+      kind: "execute",
+      title: "make",
+      status: "in_progress",
+      content: [{ type: "terminal", terminalId: "c1" }],
+    });
+    for (const data of ["a", "b"]) {
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c1",
+        _meta: { terminal_output_delta: { terminal_id: "c1", data } },
+      });
+    }
+    update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "c1",
+      status: "completed",
+    });
+    send({ id: message.id, result: { stopReason: "end_turn" } });
+  });
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    { name: "fake", kind: "codex", env: { CODEX_PATH: "/bin/false" } },
+    entryPoint,
+  );
+  const got: unknown[] = [];
+  client.onSessionUpdate(({ update }) => {
+    if (
+      update.sessionUpdate === "tool_call" ||
+      update.sessionUpdate === "tool_call_update"
+    ) {
+      got.push(update.content);
+    }
+  });
+
+  await client.prompt("s1", "build");
+
+  const text = (text: string) => [
+    { type: "content", content: { type: "text", text } },
+  ];
+  assert.deepEqual(got, [
+    [{ type: "terminal", terminalId: "c1" }],
+    text("a"),
+    text("ab"),
+    text("ab"),
+  ]);
+});
+
+test("an MCP tool's progress shows while it runs, its result once done", () => {
+  const output = new Map<string, string>();
+  const progress = (data: string): ToolCallUpdate => ({
+    toolCallId: "call-1",
+    _meta: { mcp_output_delta: { data } },
+  });
+
+  const first = normalizeToolCallOutput(
+    "session-1",
+    progress("fetching"),
+    output,
+  );
+  const second = normalizeToolCallOutput(
+    "session-1",
+    progress("parsing"),
+    output,
+  );
+  const result: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "completed",
+    rawOutput: { result: { content: [{ type: "text", text: "3 rows" }] } },
+  };
+  const done = normalizeToolCallOutput("session-1", result, output);
+
+  const text = (text: string) => [
+    { type: "content", content: { type: "text", text } },
+  ];
+  assert.deepEqual(first.content, text("fetching"));
+  assert.deepEqual(second.content, text("fetching\nparsing"));
+  assert.deepEqual(done.content, text("3 rows"));
+  assert.equal(output.size, 0);
+});
+
+test("a failed MCP tool shows its error", () => {
+  const update: ToolCallUpdate = {
+    toolCallId: "call-1",
+    status: "failed",
+    rawOutput: { result: null, error: { message: "server unreachable" } },
+  };
+
+  const normalized = normalizeToolCallOutput("session-1", update, new Map());
+
+  assert.deepEqual(normalized.content, [
+    { type: "content", content: { type: "text", text: "server unreachable" } },
   ]);
 });
