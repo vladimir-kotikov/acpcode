@@ -54,19 +54,19 @@ export const windowFolders = (windows: WindowInfo[]): string[] => [
   ),
 ];
 
-export function readJson<T>(file: string): T | undefined {
+export const readJson = <T>(file: string): T | undefined => {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8")) as T;
   } catch {
     return undefined;
   }
-}
+};
 
-export function isAlive(pid: number): boolean {
+export const isAlive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
-}
+};

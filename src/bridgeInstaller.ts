@@ -29,10 +29,10 @@ const bridgeSpec = (kind: Kind): string =>
  *  a pinned range); without it, only a missing bridge or one installed for a
  *  different pin is, so a normal startup never touches the network.
  *  `only` limits it to those kinds. */
-export async function installBridges(
+export const installBridges = async (
   update: boolean,
   only?: Kind[],
-): Promise<void> {
+): Promise<void> => {
   const agents = getAgents();
   const kinds = [...new Set(agents.map(agent => agent.kind))].filter(
     kind => !only || only.includes(kind),
@@ -54,7 +54,7 @@ export async function installBridges(
       return installWithProgress(agent, spec);
     }),
   );
-}
+};
 
 const CHECKED_AT_KEY = "bridgeUpdates.checkedAt";
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -62,10 +62,10 @@ export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** Asks the registry whether a configured agent's bridge has a newer version
  *  for its spec, at most once a day across windows (`state` is global), and
  *  offers to install it. Never installs on its own; offline, it only logs. */
-export function checkBridgeUpdates(
+export const checkBridgeUpdates = (
   state: vscode.Memento,
   install: (kinds: Kind[]) => Thenable<unknown>,
-): Promise<void> {
+): Promise<void> => {
   const checkedAt = state.get<number>(CHECKED_AT_KEY, 0);
   if (Date.now() - checkedAt < UPDATE_CHECK_INTERVAL_MS) {
     return Promise.resolve();
@@ -112,13 +112,13 @@ export function checkBridgeUpdates(
           `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
         ),
     );
-}
+};
 
 /** Failures are shown, not thrown. */
-async function installWithProgress(
+const installWithProgress = async (
   agent: AgentConfig,
   spec: string,
-): Promise<void> {
+): Promise<void> => {
   const pkg = bridgePackage(agent.kind);
   const cwd =
     vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
@@ -155,4 +155,4 @@ async function installWithProgress(
       )
       .then(choice => choice && output().show());
   }
-}
+};

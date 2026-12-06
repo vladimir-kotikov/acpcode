@@ -9,7 +9,7 @@ export interface AgentConfig {
   env?: Record<string, string>;
 }
 
-function expandHome(value: string): string {
+const expandHome = (value: string): string => {
   if (value === "~") {
     return os.homedir();
   }
@@ -17,14 +17,12 @@ function expandHome(value: string): string {
     return os.homedir() + value.slice(1);
   }
   return value;
-}
+};
 
 /** Environment overlay for spawning this agent's ACP subprocess, expanding
  *  `~` in values the way a shell would (mirrors `CLAUDE_CONFIG_DIR=~/.claude-personal`). */
-export function agentEnv(agent: AgentConfig): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(agent.env ?? {})) {
-    env[key] = expandHome(value);
-  }
-  return env;
-}
+export const agentEnv = (agent: AgentConfig): NodeJS.ProcessEnv =>
+  Object.entries(agent.env ?? {}).reduce<NodeJS.ProcessEnv>(
+    (env, [key, value]) => ({ ...env, [key]: expandHome(value) }),
+    {},
+  );

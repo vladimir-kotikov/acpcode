@@ -43,9 +43,9 @@ import { text, type ToolMeta } from "./toolMeta.ts";
 /** Pulls the AIR extension's session-failure title out of a response's
  *  `_meta`, but only when `severity` is "error" — see `prompt()`'s doc
  *  comment for why this needs checking at all. */
-function extractAirFailureTitle(
+const extractAirFailureTitle = (
   meta: { [key: string]: unknown } | null | undefined,
-): string | undefined {
+): string | undefined => {
   const jetbrains = meta?.jetbrains;
   const air =
     jetbrains && typeof jetbrains === "object"
@@ -60,7 +60,7 @@ function extractAirFailureTitle(
   }
   const { title, severity } = failure as Record<string, unknown>;
   return severity === "error" && typeof title === "string" ? title : undefined;
-}
+};
 
 type CompactionEvent = Extract<
   SessionUpdate,
@@ -74,11 +74,11 @@ type CompactionEvent = Extract<
  *  message (see the Claude kind's `mapUpdate` for bridges that still do).
  *  `compactions` holds each one's summary so far and error, keyed by session
  *  and compaction id; a missing key means a new compaction. */
-function compactionAsToolCall(
+const compactionAsToolCall = (
   sessionId: SessionId,
   update: CompactionEvent,
   compactions: Map<string, Compaction>,
-): SessionUpdate {
+): SessionUpdate => {
   const key = `${sessionId}\0${update.compactionId}`;
   const known = compactions.get(key);
   const compaction = known ?? { summary: "" };
@@ -125,7 +125,7 @@ function compactionAsToolCall(
       status === "in_progress" || status === "completed" ? status : "failed",
     content: text ? [{ type: "content", content: { type: "text", text } }] : [],
   };
-}
+};
 
 type Compaction = { summary: string; error?: string };
 
@@ -175,10 +175,10 @@ export function heldBy(err: unknown): string | undefined {
  *  its parent, as a subagent's own calls do (see `ToolMeta`). Its end,
  *  `subagent_state_update`, completes the call. `subagents` maps each
  *  subagent's session to its root's; `undefined` drops the message. */
-function foldSubagent(
+const foldSubagent = (
   message: AnyMessage,
   subagents: Map<string, string>,
-): AnyMessage | undefined {
+): AnyMessage | undefined => {
   if (!("method" in message)) {
     return message;
   }
@@ -261,7 +261,7 @@ function foldSubagent(
   return SUBAGENT_WORK.has(String(update.sessionUpdate))
     ? folded({ update: under(update) })
     : undefined;
-}
+};
 
 export type ConnectionState = {
   state: "connecting" | "connected" | "error";
@@ -320,7 +320,7 @@ export type SteeringResponse =
 /** The output a call's `rawOutput` holds that its content doesn't: codex's
  *  command output and MCP tool results (or errors). Not any other `rawOutput` — Claude's
  *  repeats what its content shows, or says less (an edit's diff stays). */
-function rawOutputText(raw: unknown): string | undefined {
+const rawOutputText = (raw: unknown): string | undefined => {
   if (!raw || typeof raw !== "object") {
     return undefined;
   }
@@ -340,7 +340,7 @@ function rawOutputText(raw: unknown): string | undefined {
     : "";
   const message = (error as { message?: unknown } | null | undefined)?.message;
   return text || (typeof message === "string" && message) || undefined;
-}
+};
 
 /** A `_meta` delta's chunk: `{ data }`. */
 const deltaData = (delta: unknown): string | undefined => {
@@ -354,11 +354,11 @@ const deltaData = (delta: unknown): string | undefined => {
  *  codex MCP tool says while it runs, until its result). `toolOutput` holds
  *  each running call's output so far, keyed by session and call: an update
  *  carries only its own chunk. */
-export function normalizeToolCallOutput<T extends ToolCallUpdate>(
+export const normalizeToolCallOutput = <T extends ToolCallUpdate>(
   sessionId: SessionId,
   update: T,
   toolOutput: Map<string, string>,
-): T {
+): T => {
   const key = JSON.stringify([sessionId, update.toolCallId]);
   const progressKey = JSON.stringify([sessionId, update.toolCallId, "mcp"]);
   const meta = update._meta as Record<string, unknown> | null | undefined;
@@ -394,7 +394,7 @@ export function normalizeToolCallOutput<T extends ToolCallUpdate>(
     toolOutput.delete(progressKey);
   }
   return content === update.content ? update : { ...update, content };
-}
+};
 
 /** `RequestError`'s `message` is often just the generic JSON-RPC category
  *  (e.g. "Internal error") — the agent-specific detail, when present, is in
@@ -403,7 +403,7 @@ export function normalizeToolCallOutput<T extends ToolCallUpdate>(
  *  `RequestError` with its own message) gets wrapped by the ACP SDK itself as
  *  `internalError({ details: <original message> })` — unwrap that shape
  *  directly instead of dumping raw JSON at the user. */
-export function describeError(err: unknown): string {
+export const describeError = (err: unknown): string => {
   if (err instanceof RequestError) {
     const data = err.data;
     if (
@@ -418,7 +418,7 @@ export function describeError(err: unknown): string {
     return `${err.message}${detail}`;
   }
   return err instanceof Error ? err.message : String(err);
-}
+};
 
 const isTextual = (mimeType: string | undefined): boolean =>
   !mimeType || /^text\/|[+/](json|xml|yaml|javascript)$/.test(mimeType);
@@ -578,26 +578,28 @@ export class AgentClient implements Disposable {
     };
 
     const app = createClientApp({ name: "acpcode" })
-      .onRequest(methods.client.session.requestPermission, ctx => {
-        return new Promise<RequestPermissionResponse>(resolve => {
-          const requestId = `perm-${++this.permissionCounter}`;
-          this.pendingPermissions.set(requestId, {
-            sessionId: ctx.params.sessionId,
-            resolve,
-          });
-          ctx.signal.addEventListener("abort", () => {
-            if (this.pendingPermissions.delete(requestId)) {
-              resolve({ outcome: { outcome: "cancelled" } });
-            }
-          });
-          this.permissionRequestEmitter.fire({
-            requestId,
-            sessionId: ctx.params.sessionId,
-            toolCall: this.mapToolCall(ctx.params.toolCall),
-            options: ctx.params.options,
-          });
-        });
-      })
+      .onRequest(
+        methods.client.session.requestPermission,
+        ctx =>
+          new Promise<RequestPermissionResponse>(resolve => {
+            const requestId = `perm-${++this.permissionCounter}`;
+            this.pendingPermissions.set(requestId, {
+              sessionId: ctx.params.sessionId,
+              resolve,
+            });
+            ctx.signal.addEventListener("abort", () => {
+              if (this.pendingPermissions.delete(requestId)) {
+                resolve({ outcome: { outcome: "cancelled" } });
+              }
+            });
+            this.permissionRequestEmitter.fire({
+              requestId,
+              sessionId: ctx.params.sessionId,
+              toolCall: this.mapToolCall(ctx.params.toolCall),
+              options: ctx.params.options,
+            });
+          }),
+      )
       .onNotification(
         "_session/list/changes",
         { parse: params => params as SessionListChanges },
@@ -756,11 +758,11 @@ export class AgentClient implements Disposable {
 
   /** ACP: a client MUST NOT call an optional method the agent didn't
    *  advertise — fails here instead. */
-  private requireCapability(method: string, advertised: unknown): void {
+  private requireCapability = (method: string, advertised: unknown): void => {
     if (!advertised) {
       throw new Error(`the agent doesn't support ${method}`);
     }
-  }
+  };
 
   /** `additionalDirectories`, for an agent that takes them. */
   private directories(additionalDirectories: string[] | undefined): {
@@ -773,19 +775,19 @@ export class AgentClient implements Disposable {
   }
 
   /** A throwaway connection to a freshly installed bridge; see `BridgeProbe`. */
-  static async probe(
+  static probe = async (
     agent: AgentConfig,
     entryPoint: string,
     cwd: string,
     output: Output,
-  ): Promise<void> {
+  ): Promise<void> => {
     const client = new AgentClient(cwd, output);
     try {
       await client.connect(agent, entryPoint);
     } finally {
       client.disconnectChild();
     }
-  }
+  };
 
   /** The sign-ins `signIn` can run: not those that need a key or gateway
    *  settings from the user. */
@@ -938,14 +940,12 @@ export class AgentClient implements Disposable {
       "session/list",
       this.agentCapabilities.sessionCapabilities?.list,
     );
-    const sessions: SessionInfo[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      seen.add(cursor ?? "");
-      const response = await this.requireAgent().request(
-        methods.agent.session.list,
-        {
+    const page = (
+      cursor: string | undefined,
+      seen: Set<string>,
+    ): Promise<SessionInfo[]> =>
+      this.requireAgent()
+        .request(methods.agent.session.list, {
           ...(cwd ? { cwd } : {}),
           ...(cursor ? { cursor } : {}),
           // Archived rows come too when asked (flagged in `_meta`); the index
@@ -960,12 +960,18 @@ export class AgentClient implements Disposable {
               },
             },
           },
-        },
-      );
-      sessions.push(...response.sessions);
-      cursor = response.nextCursor ?? undefined;
-    } while (cursor && !seen.has(cursor)); // a repeated cursor would loop
-    return sessions;
+        })
+        .then(response => {
+          const next = response.nextCursor ?? undefined;
+          // A repeated cursor would loop.
+          return next && !seen.has(next)
+            ? page(next, seen.add(next)).then(rest => [
+                ...response.sessions,
+                ...rest,
+              ])
+            : response.sessions;
+        });
+    return page(undefined, new Set([""]));
   }
 
   /** A session request's `_meta`: the kind's ask for model calls, and
@@ -1289,16 +1295,16 @@ export class AgentClient implements Disposable {
     });
     // ACP prompt-turn: the client MUST answer the session's pending
     // permission requests with `cancelled` once it has cancelled the turn.
-    for (const [requestId, pending] of this.pendingPermissions) {
+    this.pendingPermissions.forEach((pending, requestId) => {
       if (pending.sessionId === sessionId) {
         this.resolvePermission(requestId, null);
       }
-    }
-    for (const [requestId, pending] of this.pendingElicitations) {
+    });
+    this.pendingElicitations.forEach((pending, requestId) => {
       if (pending.sessionId === sessionId) {
         this.resolveElicitation(requestId, { action: "cancel" });
       }
-    }
+    });
   }
 
   async setConfigOption(
@@ -1346,9 +1352,9 @@ export class AgentClient implements Disposable {
     }
     this.agent = undefined;
     this.authMethods = [];
-    for (const { resolve } of this.pendingPermissions.values()) {
-      resolve({ outcome: { outcome: "cancelled" } });
-    }
+    this.pendingPermissions.forEach(({ resolve }) =>
+      resolve({ outcome: { outcome: "cancelled" } }),
+    );
     this.pendingPermissions.clear();
   }
 

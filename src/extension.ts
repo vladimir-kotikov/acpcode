@@ -24,7 +24,7 @@ import {
 } from "./ahp/hostFiles.ts";
 import { getAgents } from "./settings.ts";
 
-export function activate(context: vscode.ExtensionContext) {
+export const activate = (context: vscode.ExtensionContext) => {
   setBridgesDir(bridgesDir(context));
   const checkUpdates = () =>
     checkBridgeUpdates(context.globalState, kinds =>
@@ -71,7 +71,7 @@ export function activate(context: vscode.ExtensionContext) {
   // After the startup install, so a missing bridge isn't offered as an update.
   void installBridges(false).then(checkUpdates);
   startAgentHost(context);
-}
+};
 
 const AGENT_HOST_NAME = "ACP Code";
 
@@ -79,7 +79,7 @@ const AGENT_HOST_NAME = "ACP Code";
  *  keeps working. Kept in global storage, which all profiles share, not
  *  globalState, which they don't: the Agents window runs in its own "Agents"
  *  profile and would otherwise mint a token of its own. */
-function agentHostToken(context: vscode.ExtensionContext): string {
+const agentHostToken = (context: vscode.ExtensionContext): string => {
   const file = path.join(agentHostDir(context), "token");
   try {
     return fs.readFileSync(file, "utf8");
@@ -97,7 +97,7 @@ function agentHostToken(context: vscode.ExtensionContext): string {
     // Another window got there first.
     return fs.readFileSync(file, "utf8");
   }
-}
+};
 
 /** State shared with the detached host (`ahp/hostMain.ts`). Global storage,
  *  so every window talks to the same host. */
@@ -118,7 +118,7 @@ const agentHostPort = (): number =>
 /** Changes with every install, so a reinstall or update restarts the host:
  *  the version alone doesn't change on dev reinstalls. Running from source,
  *  it also changes with every edit of the host's code. */
-function agentHostBuild(context: vscode.ExtensionContext): string {
+const agentHostBuild = (context: vscode.ExtensionContext): string => {
   const installed = fs.statSync(
     path.join(context.extensionPath, "package.json"),
   ).mtimeMs;
@@ -126,11 +126,11 @@ function agentHostBuild(context: vscode.ExtensionContext): string {
   return context.extensionMode === vscode.ExtensionMode.Development
     ? `${build}+${newestSourceEdit(context.extensionPath)}`
     : build;
-}
+};
 
 /** When the code the host runs was last edited. */
-function newestSourceEdit(extensionPath: string): number {
-  return Math.max(
+const newestSourceEdit = (extensionPath: string): number =>
+  Math.max(
     0,
     ...["acp", "ahp", "shared"].flatMap(dir => {
       const root = path.join(extensionPath, "src", dir);
@@ -144,11 +144,10 @@ function newestSourceEdit(extensionPath: string): number {
       }
     }),
   );
-}
 
 /** Tells the host about this window, and starts it unless one from this
  *  build is already running (e.g. it outlived a window reload). */
-function startAgentHost(context: vscode.ExtensionContext): void {
+const startAgentHost = (context: vscode.ExtensionContext): void => {
   if (
     !vscode.workspace
       .getConfiguration("acpcode.agentHost")
@@ -227,12 +226,12 @@ function startAgentHost(context: vscode.ExtensionContext): void {
         }
       });
   }
-}
+};
 
 /** Chat's failed connections never reach the extension, so a stale entry
  *  (old port, another profile's token, a workspace-level override) would
  *  otherwise just make the agents silently vanish from the picker. */
-function warnIfChatPointsElsewhere(context: vscode.ExtensionContext): void {
+const warnIfChatPointsElsewhere = (context: vscode.ExtensionContext): void => {
   const entry = vscode.workspace
     .getConfiguration("chat")
     .get<{ name: string; address: string; connectionToken?: string }[]>(
@@ -250,17 +249,17 @@ function warnIfChatPointsElsewhere(context: vscode.ExtensionContext): void {
   void vscode.window.showWarningMessage(
     `Chat's "${AGENT_HOST_NAME}" agent host entry (chat.workspaceRemoteAgentHosts) doesn't match the running host (127.0.0.1:${agentHostPort()}), so Chat can't connect to it. Check workspace settings for an override, or run "ACP Code: Connect VS Code Chat to ACP Agents".`,
   );
-}
+};
 
-function restartAgentHost(context: vscode.ExtensionContext): Promise<void> {
+const restartAgentHost = (context: vscode.ExtensionContext): Promise<void> => {
   const files = hostFiles(agentHostDir(context));
   return stopProcess(readJson<HostInfo>(files.host)?.pid).then(() =>
     spawnAgentHost(context, files),
   );
-}
+};
 
 /** SIGTERM, then SIGKILL if it's still around after 5 s. */
-function stopProcess(pid: number | undefined): Promise<void> {
+const stopProcess = (pid: number | undefined): Promise<void> => {
   if (!pid || !isAlive(pid)) {
     return Promise.resolve();
   }
@@ -278,12 +277,12 @@ function stopProcess(pid: number | undefined): Promise<void> {
       resolve();
     }, 100);
   });
-}
+};
 
-function spawnAgentHost(
+const spawnAgentHost = (
   context: vscode.ExtensionContext,
   files: ReturnType<typeof hostFiles>,
-): void {
+): void => {
   // Appended to rather than truncated: windows starting together each spawn
   // a host, and the losers' "port in use" line lands next to the winner's log.
   if (fs.existsSync(files.log) && fs.statSync(files.log).size > 1_000_000) {
@@ -329,11 +328,11 @@ function spawnAgentHost(
         });
     }
   });
-}
+};
 
-async function connectChatToAgentHost(
+const connectChatToAgentHost = async (
   context: vscode.ExtensionContext,
-): Promise<void> {
+): Promise<void> => {
   const entry = {
     name: AGENT_HOST_NAME,
     address: `127.0.0.1:${agentHostPort()}`,
@@ -374,4 +373,4 @@ async function connectChatToAgentHost(
       void vscode.commands.executeCommand("workbench.action.reloadWindow");
     }
   }
-}
+};

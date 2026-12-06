@@ -22,6 +22,7 @@ import {
   type StateAction,
 } from "@microsoft/agent-host-protocol";
 import type { Disposable, Output } from "../shared/events.ts";
+import { sequentially } from "../shared/sequentially.ts";
 import { WebSocketServer, type WebSocket } from "ws";
 
 export const ROOT_CHANNEL = "ahp-root://";
@@ -29,7 +30,7 @@ const PROTOCOL_VERSION = "1.0.0";
 
 /** The offered version to answer with — it must be one of them: ours, or
  *  else the lowest 1.x, the closest to ours (minor versions only add). */
-export function negotiate(offered: readonly string[]): string | undefined {
+export const negotiate = (offered: readonly string[]): string | undefined => {
   if (offered.includes(PROTOCOL_VERSION)) {
     return PROTOCOL_VERSION;
   }
@@ -40,7 +41,7 @@ export function negotiate(offered: readonly string[]): string | undefined {
       const [x, y] = [parts(a), parts(b)];
       return x[1] - y[1] || x[2] - y[2];
     })[0];
-}
+};
 
 // How many recent action envelopes `reconnect` can replay before falling back
 // to fresh snapshots.
@@ -89,12 +90,12 @@ type ChannelState = RootState | SessionState | ChatState;
  *  sessions created by the client live under its own `<provider>:/…` URI. */
 export type ChannelKind = "root" | "session" | "chat";
 
-function reduce(
+const reduce = (
   kind: ChannelKind,
   state: ChannelState,
   action: StateAction,
   log: (msg: string) => void,
-): ChannelState {
+): ChannelState => {
   if (kind === "root") {
     return rootReducer(state as RootState, action as RootAction, log);
   }
@@ -102,7 +103,7 @@ function reduce(
     return sessionReducer(state as SessionState, action as SessionAction, log);
   }
   return chatReducer(state as ChatState, action as ChatAction, log);
-}
+};
 
 /** A minimal Agent Host Protocol server: one authoritative state tree per
  *  channel, mutated only through the protocol package's own reducers (the
@@ -188,9 +189,9 @@ export class AhpServer implements Disposable {
   /** Broadcasts a protocol notification (e.g. `root/sessionAdded`) to every
    *  connection, subscribed or not. */
   notify(method: string, params: object): void {
-    for (const connection of this.connections) {
-      this.send(connection, { jsonrpc: "2.0", method, params });
-    }
+    this.connections.forEach(connection =>
+      this.send(connection, { jsonrpc: "2.0", method, params }),
+    );
   }
 
   private apply(
@@ -219,13 +220,13 @@ export class AhpServer implements Disposable {
     if (this.replayBuffer.length > REPLAY_BUFFER_SIZE) {
       this.replayBuffer.shift();
     }
-    for (const connection of this.subscribers.get(channel) ?? []) {
+    this.subscribers.get(channel)?.forEach(connection =>
       this.send(connection, {
         jsonrpc: "2.0",
         method: "action",
         params: envelope,
-      });
-    }
+      }),
+    );
   }
 
   private snapshot(channel: string): Snapshot {
@@ -271,13 +272,11 @@ export class AhpServer implements Disposable {
         { data: { supportedVersions: [PROTOCOL_VERSION] } },
       );
     }
-    const snapshots: Snapshot[] = [];
-    for (const channel of params.initialSubscriptions ?? []) {
-      const snapshot = await this.subscribe(channel, connection);
-      if (snapshot) {
-        snapshots.push(snapshot);
-      }
-    }
+    const snapshots = (
+      await sequentially(params.initialSubscriptions ?? [], channel =>
+        this.subscribe(channel, connection),
+      )
+    ).filter(snapshot => snapshot !== undefined);
     return {
       protocolVersion,
       serverSeq: this.serverSeq,
@@ -313,16 +312,16 @@ export class AhpServer implements Disposable {
     const canReplay =
       params.lastSeenServerSeq >= oldest - 1 &&
       params.lastSeenServerSeq <= this.serverSeq;
-    const snapshots: Snapshot[] = [];
-    const missing: string[] = [];
-    for (const channel of params.subscriptions) {
-      const snapshot = await this.subscribe(channel, connection);
-      if (snapshot) {
-        snapshots.push(snapshot);
-      } else {
-        missing.push(channel);
-      }
-    }
+    const subscribed = await sequentially(params.subscriptions, channel =>
+      this.subscribe(channel, connection).then(snapshot => ({
+        channel,
+        snapshot,
+      })),
+    );
+    const snapshots = subscribed.flatMap(({ snapshot }) => snapshot ?? []);
+    const missing = subscribed.flatMap(({ channel, snapshot }) =>
+      snapshot ? [] : [channel],
+    );
     if (!canReplay) {
       return { type: "snapshot", snapshots } as ReconnectResult;
     }
@@ -427,9 +426,7 @@ export class AhpServer implements Disposable {
       this.connections.delete(connection);
       // Not leaving them: the client reconnects to them, with the state
       // it had.
-      for (const set of this.subscribers.values()) {
-        set.delete(connection);
-      }
+      this.subscribers.forEach(set => set.delete(connection));
     });
     ws.on("message", raw => void this.onMessage(String(raw), connection));
   }
@@ -489,16 +486,14 @@ export class AhpServer implements Disposable {
     }
   }
 
-  private send(connection: AhpConnection, message: object): void {
+  private send = (connection: AhpConnection, message: object): void => {
     if (connection.ws.readyState === connection.ws.OPEN) {
       connection.ws.send(JSON.stringify(message));
     }
-  }
+  };
 
   dispose(): void {
-    for (const connection of this.connections) {
-      connection.ws.close();
-    }
+    this.connections.forEach(connection => connection.ws.close());
     this.wss?.close();
   }
 }

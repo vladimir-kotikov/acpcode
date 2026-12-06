@@ -14,8 +14,9 @@ import {
 import { fakeAgent } from "./fakeAgent.test-util.ts";
 import { waitFor } from "./fakeClaude.test-util.ts";
 import { toolMetaOf } from "./toolMeta.ts";
+import { sequentially } from "../shared/sequentially.ts";
 
-function clientForSteering(response: SteeringResponse) {
+const clientForSteering = (response: SteeringResponse) => {
   const client = new AgentClient("/workspace", {
     append: () => undefined,
     appendLine: () => undefined,
@@ -37,7 +38,7 @@ function clientForSteering(response: SteeringResponse) {
     },
   };
   return { client, requests };
-}
+};
 
 test("steering opts into a host-owned prompt fallback", async () => {
   const { client, requests } = clientForSteering({
@@ -523,7 +524,7 @@ test("an agent's form reaches the frontend and its answer goes back; other kinds
 /** A client of an agent that asks a form on every prompt when the client
  *  takes forms, reports the answer as a message chunk and ends the turn;
  *  without forms it reports `no forms`. `texts` collects the chunks. */
-async function formAsker(t: TestContext, elicitation: boolean) {
+const formAsker = async (t: TestContext, elicitation: boolean) => {
   const entryPoint = fakeAgent(t, (message, send) => {
     const state = globalThis as { forms?: boolean };
     const say = (text: string) =>
@@ -589,7 +590,7 @@ async function formAsker(t: TestContext, elicitation: boolean) {
     }
   });
   return { client, texts };
-}
+};
 
 test("forms are offered to the agent only by a frontend that answers them", async t => {
   const { client, texts } = await formAsker(t, false);
@@ -616,7 +617,7 @@ test("cancelling a prompt answers its session's open form as cancelled", async t
 
 /** A client of an agent advertising `agentCapabilities`, which answers
  *  session/new with the directories it got, and session/load. */
-async function clientOf(t: TestContext, agentCapabilities: object) {
+const clientOf = async (t: TestContext, agentCapabilities: object) => {
   const entryPoint = fakeAgent(
     t,
     (message, send) => {
@@ -650,7 +651,7 @@ async function clientOf(t: TestContext, agentCapabilities: object) {
     entryPoint,
   );
   return client;
-}
+};
 
 test("optional session methods go only to an agent that advertises them", async t => {
   const bare = await clientOf(t, {});
@@ -713,19 +714,19 @@ test("renaming and archiving use ACP's standard methods where the agent advertis
     }
   }, {});
 
-  for (const client of [standard, legacy]) {
+  await sequentially([standard, legacy], async client => {
     await client.renameSession("s1", "New title");
     await client.archiveSession("s1", true);
     await client.archiveSession("s1", false);
-  }
+  });
 });
 
 /** What an agent advertising `promptCapabilities` gets for `attachments`. */
-async function promptedWith(
+const promptedWith = async (
   t: TestContext,
   promptCapabilities: object,
   attachments: Attachment[],
-) {
+) => {
   // Answers a prompt with the blocks it got, as a message chunk.
   const entryPoint = fakeAgent(
     t,
@@ -774,7 +775,7 @@ async function promptedWith(
   });
   await client.prompt("s1", "", attachments);
   return got;
-}
+};
 
 const base64 = (text: string) => Buffer.from(text).toString("base64");
 const notes: Attachment = {
@@ -897,9 +898,9 @@ test("compaction updates reach frontends as the Compact conversation tool call",
         status: "cancelled",
       },
     ];
-    for (const update of updates) {
-      send({ method: "session/update", params: { sessionId: "s1", update } });
-    }
+    updates.forEach(update =>
+      send({ method: "session/update", params: { sessionId: "s1", update } }),
+    );
     send({ id: message.id, result: { stopReason: "end_turn" } });
   });
   const client = new AgentClient("/", {
@@ -966,7 +967,7 @@ test("a replayed compaction summary shows as the Compact conversation tool call"
     }
     const pasted =
       "This session is being continued from a previous conversation, see notes.";
-    for (const text of [pasted, message.params.prompt[0].text]) {
+    [pasted, message.params.prompt[0].text].forEach(text =>
       send({
         method: "session/update",
         params: {
@@ -976,8 +977,8 @@ test("a replayed compaction summary shows as the Compact conversation tool call"
             content: { type: "text", text },
           },
         },
-      });
-    }
+      }),
+    );
     send({ id: message.id, result: { stopReason: "end_turn" } });
   });
   const client = new AgentClient("/", {
@@ -1185,13 +1186,13 @@ test("the agent's streamed command output reaches session subscribers", async t 
       status: "in_progress",
       content: [{ type: "terminal", terminalId: "c1" }],
     });
-    for (const data of ["a", "b"]) {
+    ["a", "b"].forEach(data =>
       update({
         sessionUpdate: "tool_call_update",
         toolCallId: "c1",
         _meta: { terminal_output_delta: { terminal_id: "c1", data } },
-      });
-    }
+      }),
+    );
     update({
       sessionUpdate: "tool_call_update",
       toolCallId: "c1",
@@ -1361,7 +1362,7 @@ test("a kind's model calls ride on its session requests' _meta and come out as e
 
 /** A client of `kind` whose fake agent answers each session request with
  *  the `_meta` it got. */
-async function echoingSessionMeta(t: TestContext, kind: "claude" | "codex") {
+const echoingSessionMeta = async (t: TestContext, kind: "claude" | "codex") => {
   const entryPoint = fakeAgent(
     t,
     (message, send) => {
@@ -1395,7 +1396,7 @@ async function echoingSessionMeta(t: TestContext, kind: "claude" | "codex") {
     entryPoint,
   );
   return client;
-}
+};
 
 test("new, loaded and forked Claude sessions ask for its model calls, a fork's with its fork point", async t => {
   const client = await echoingSessionMeta(t, "claude");

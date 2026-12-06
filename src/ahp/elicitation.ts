@@ -37,7 +37,7 @@ const choicesOf = (property: Property): ChatInputOption[] | undefined => {
 export const SECRET_ANSWER_WARNING =
   "Your answer will show in the chat and its history.";
 
-function questionOf(question: Question): ChatInputQuestion {
+const questionOf = (question: Question): ChatInputQuestion => {
   const { key, property, required } = question;
   const message = property.description || property.title || key;
   const base = {
@@ -106,7 +106,7 @@ function questionOf(question: Question): ChatInputQuestion {
       defaultValue: property.default,
     }),
   };
-}
+};
 
 export const inputRequestOf = (id: string, form: Form): ChatInputRequest => ({
   id,
@@ -116,7 +116,10 @@ export const inputRequestOf = (id: string, form: Form): ChatInputRequest => ({
 
 /** A text answer as the property's own kind: Chat sends typed numbers and
  *  free text as text. */
-function fromText(property: Property, text: string): ElicitationContentValue {
+const fromText = (
+  property: Property,
+  text: string,
+): ElicitationContentValue => {
   if (property.type === "number" || property.type === "integer") {
     const value = Number(text);
     return text.trim() && Number.isFinite(value) ? value : text;
@@ -125,24 +128,24 @@ function fromText(property: Property, text: string): ElicitationContentValue {
     return [text];
   }
   return property.type === "boolean" ? text === "true" : text;
-}
+};
 
 /** The ACP response to Chat's answers to a request made by `inputRequestOf`. */
-export function elicitationResponseOf(
+export const elicitationResponseOf = (
   form: Form,
   response: ChatInputResponseKind,
   answers: Record<string, ChatInputAnswer> = {},
-): CreateElicitationResponse {
+): CreateElicitationResponse => {
   if (response !== ChatInputResponseKind.Accept) {
     return {
       action: response === ChatInputResponseKind.Decline ? "decline" : "cancel",
     };
   }
   const content: Record<string, ElicitationContentValue> = {};
-  for (const { key, property, freeText } of form.questions) {
+  form.questions.forEach(({ key, property, freeText }) => {
     const answer = answers[key];
     if (!answer || answer.state === ChatInputAnswerState.Skipped) {
-      continue;
+      return;
     }
     const { value } = answer;
     const typed =
@@ -164,6 +167,6 @@ export function elicitationResponseOf(
     if (freeText && typed.length) {
       content[freeText] = typed.join("\n");
     }
-  }
+  });
   return { action: "accept", content };
-}
+};

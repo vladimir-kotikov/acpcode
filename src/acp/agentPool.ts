@@ -54,9 +54,7 @@ export class AgentConnectionPool implements Disposable {
   }
 
   dispose(): void {
-    for (const client of this.clients.values()) {
-      client.dispose();
-    }
+    this.clients.forEach(client => client.dispose());
     this.clients.clear();
   }
 }

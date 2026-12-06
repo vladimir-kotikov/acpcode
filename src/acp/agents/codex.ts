@@ -49,7 +49,7 @@ const withoutNotePointer = (question: Question): Question => {
 /** Codex follows a select that takes another answer with a note box, which
  *  names the select in `_meta`. Codex can ask without stopping: it then drops
  *  an answer that comes after its turn ends. */
-function formOf(request: FormRequest): Form {
+const formOf = (request: FormRequest): Form => {
   const form = plainForm(request);
   const notes = new Map(
     form.questions.flatMap(({ key, property }) => {
@@ -72,7 +72,7 @@ function formOf(request: FormRequest): Form {
       unansweredNotice: UNANSWERED_QUESTION_NOTICE,
     }),
   };
-}
+};
 
 /** The model families to title with, smallest first. */
 const TITLE_FAMILIES = [/-luna$/, /-terra$/];

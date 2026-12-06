@@ -20,17 +20,17 @@ const bridgeOf = (kind: Kind) => KINDS[kind].bridge;
  *  can lack the `node` that sits right next to them (Homebrew, nvm, mise, the
  *  official installer): found through `COMMON_DIRS`, they'd fail with "env:
  *  node: No such file or directory". */
-function withDirOnPath(
+const withDirOnPath = (
   env: NodeJS.ProcessEnv,
   file: string,
-): NodeJS.ProcessEnv {
+): NodeJS.ProcessEnv => {
   // Windows spells it "Path"; a second, differently cased key would clash.
   const key = Object.keys(env).find(k => k.toUpperCase() === "PATH") ?? "PATH";
   return {
     ...env,
     [key]: [path.dirname(file), env[key]].filter(Boolean).join(path.delimiter),
   };
-}
+};
 
 /** Searched after PATH: a GUI-launched VS Code's PATH can miss them. */
 const COMMON_DIRS = [
@@ -41,32 +41,33 @@ const COMMON_DIRS = [
 
 const pathDirs = () => (process.env.PATH ?? "").split(path.delimiter);
 
-function findExecutable(name: string, dirs: string[]): string | undefined {
+const isExecutable = (file: string): boolean => {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const findExecutable = (name: string, dirs: string[]): string | undefined => {
   const names =
     process.platform === "win32" ? [`${name}.exe`, `${name}.cmd`] : [name];
-  for (const dir of dirs.filter(Boolean)) {
-    for (const exe of names) {
-      const candidate = path.join(dir, exe);
-      try {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return candidate;
-      } catch {
-        // not here — keep looking
-      }
-    }
-  }
-  return undefined;
-}
+  return dirs
+    .filter(Boolean)
+    .flatMap(dir => names.map(exe => path.join(dir, exe)))
+    .find(isExecutable);
+};
 
 /** `env` with the kind's agent CLI set for its bridge, unless `env` already
  *  points at one. The user's CLI follows its own updates, while a bundled one
  *  lags (new models refuse old versions outright: "Claude Code 2.1.232 does
  *  not support this model"); the bundled copies aren't even installed (see
  *  `install`), so a missing CLI is an error, not a fallback. */
-export function withAgentCli(
+export const withAgentCli = (
   kind: Kind,
   env: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
+): NodeJS.ProcessEnv => {
   const { cli, cliEnv, cliDirs } = bridgeOf(kind);
   const dirs = [...cliDirs, ...COMMON_DIRS];
   const found = env[cliEnv] ?? findExecutable(cli, [...pathDirs(), ...dirs]);
@@ -76,29 +77,28 @@ export function withAgentCli(
     );
   }
   return withDirOnPath({ ...env, [cliEnv]: found }, found);
-}
+};
 
 /** The env an agent's processes run with — its bridge, and the CLI when run
  *  directly: ours, overlaid with the agent's configured env, with its CLI
  *  found. */
-export function agentProcessEnv(agent: AgentConfig): NodeJS.ProcessEnv {
-  return withAgentCli(agent.kind, { ...process.env, ...agentEnv(agent) });
-}
+export const agentProcessEnv = (agent: AgentConfig): NodeJS.ProcessEnv =>
+  withAgentCli(agent.kind, { ...process.env, ...agentEnv(agent) });
 
 let bridgesDir: string | undefined;
 
 /** Global storage, shared by every window and the detached agent host. Set
  *  once at startup by each process that spawns bridges. */
-export function setBridgesDir(dir: string): void {
+export const setBridgesDir = (dir: string): void => {
   bridgesDir = dir;
-}
+};
 
-function kindDir(kind: Kind): string {
+const kindDir = (kind: Kind): string => {
   if (!bridgesDir) {
     throw new Error("setBridgesDir() must be called before connecting");
   }
   return path.join(bridgesDir, kind);
-}
+};
 
 export const bridgePackage = (kind: Kind): string => bridgeOf(kind).packageName;
 
@@ -111,17 +111,17 @@ export const installedBridge = (kind: Kind): InstalledBridge | undefined =>
   readJson<InstalledBridge>(path.join(kindDir(kind), "current.json"));
 
 /** Atomic, so another process never reads half a file. */
-function writeCurrent(kind: Kind, current: InstalledBridge): void {
+const writeCurrent = (kind: Kind, current: InstalledBridge): void => {
   const file = path.join(kindDir(kind), "current.json");
   const tmp = `${file}.${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(current));
   fs.renameSync(tmp, file);
-}
+};
 
 /** Bin entry point of an installed bridge version. Read from its package.json
  *  rather than through Node's resolver, which would depend on the package's
  *  "exports" map shape. */
-function entryPoint(kind: Kind, version: string): string {
+const entryPoint = (kind: Kind, version: string): string => {
   const { packageName, binName } = bridgeOf(kind);
   const pkgDir = path.join(kindDir(kind), version, "node_modules", packageName);
   const binRel = (
@@ -135,7 +135,7 @@ function entryPoint(kind: Kind, version: string): string {
     );
   }
   return path.join(pkgDir, binRel);
-}
+};
 
 const installs = new Map<Kind, Promise<InstallResult>>();
 
@@ -143,7 +143,7 @@ const installs = new Map<Kind, Promise<InstallResult>>();
  *  extension host does (`installBridge`, with UI), so a connect there waits
  *  for an install it has in flight; the detached host just reads what's on
  *  disk. */
-export async function bridgeEntryPoint(kind: Kind): Promise<string> {
+export const bridgeEntryPoint = async (kind: Kind): Promise<string> => {
   const installError = await installs.get(kind)?.then(
     () => undefined,
     (err: unknown) => err,
@@ -159,7 +159,7 @@ export async function bridgeEntryPoint(kind: Kind): Promise<string> {
     );
   }
   return entryPoint(kind, current.version);
-}
+};
 
 /** Checks that an installed bridge works with this client (spawns it and
  *  completes `initialize`, protocol version included); throws if not. */
@@ -176,37 +176,40 @@ export type InstallResult = {
  *  resolves to, and switches to it if `probe` passes; otherwise the last good
  *  install stays in use. Installs of a kind run one after another in this
  *  process, so the last call's spec is what ends up installed. */
-export function installBridge(
+export const installBridge = (
   kind: Kind,
   spec: string,
   probe: BridgeProbe,
   report: (step: string) => void,
-): Promise<InstallResult> {
+): Promise<InstallResult> => {
   const pending = (installs.get(kind) ?? Promise.resolve())
     .catch(() => {})
     .then(() => install(kind, spec, probe, report));
   installs.set(kind, pending);
   return pending;
-}
+};
 
 /** The version `spec` (an npm version, range or dist-tag) resolves to in the
  *  registry: for a range, its newest match. */
-export async function resolveBridgeVersion(
+export const resolveBridgeVersion = async (
   kind: Kind,
   spec: string,
-): Promise<string> {
+): Promise<string> => {
   // A range matching several versions lists them all, oldest first.
   const resolved = JSON.parse(
     await npm(["view", `${bridgePackage(kind)}@${spec}`, "version", "--json"]),
   ) as string | string[] | undefined;
   // No match at all is npm's own E404.
   return Array.isArray(resolved) ? resolved.at(-1)! : resolved!;
-}
+};
 
 /** Removes the temp dirs of installs that died midway (a crash, a killed
  *  window). One a day old can't be another process's install in progress. */
-export function sweepStaleTemps(dir: string, maxAgeMs = 24 * 60 * 60 * 1000) {
-  for (const name of fs.readdirSync(dir)) {
+export const sweepStaleTemps = (
+  dir: string,
+  maxAgeMs = 24 * 60 * 60 * 1000,
+) => {
+  fs.readdirSync(dir).forEach(name => {
     const tmp = path.join(dir, name);
     try {
       if (
@@ -218,17 +221,17 @@ export function sweepStaleTemps(dir: string, maxAgeMs = 24 * 60 * 60 * 1000) {
     } catch {
       // gone already, e.g. another process swept it
     }
-  }
-}
+  });
+};
 
 /** Other processes (windows) may install concurrently: each builds in a temp
  *  dir and renames it into place, so a version dir is always complete. */
-async function install(
+const install = async (
   kind: Kind,
   spec: string,
   probe: BridgeProbe,
   report: (step: string) => void,
-): Promise<InstallResult> {
+): Promise<InstallResult> => {
   const { packageName } = bridgeOf(kind);
   const dir = kindDir(kind);
   const current = installedBridge(kind);
@@ -283,11 +286,11 @@ async function install(
   // them); prune all but current if disk use ever matters.
   writeCurrent(kind, { version, spec });
   return { version, changed: true, previous: current?.version };
-}
+};
 
 const execFileAsync = promisify(execFile);
 
-async function npm(args: string[]): Promise<string> {
+const npm = async (args: string[]): Promise<string> => {
   const npmPath = findExecutable("npm", [...pathDirs(), ...COMMON_DIRS]);
   if (!npmPath) {
     throw new Error(
@@ -331,4 +334,4 @@ async function npm(args: string[]): Promise<string> {
       `npm ${args[0]} failed: ${detail || (err as Error).message}`,
     );
   }
-}
+};

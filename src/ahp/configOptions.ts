@@ -5,14 +5,14 @@ import type {
   SessionConfigOption,
   SessionConfigSelectOption,
 } from "@agentclientprotocol/sdk/unstable";
-import type { AgentConfig } from "../acp/agents/config.ts";
-import { KINDS } from "../acp/agents/kinds.ts";
 import type {
   ConfigSchema,
   SessionConfigPropertySchema,
   SessionConfigSchema,
   SessionModelInfo,
 } from "@microsoft/agent-host-protocol";
+import type { AgentConfig } from "../acp/agents/config.ts";
+import { KINDS } from "../acp/agents/kinds.ts";
 
 export type ConfigValue = string | boolean;
 type AgentKind = AgentConfig["kind"];
@@ -31,7 +31,7 @@ const AGENT_MODES = new Set(["interactive", "plan", "autopilot"]);
 // Code reserves for its dedicated pickers.
 const KEY_PREFIX = "acp.";
 
-function placement(option: SessionConfigOption, kind: AgentKind): Placement {
+const placement = (option: SessionConfigOption, kind: AgentKind): Placement => {
   if (option.category === "mode") {
     return { key: KINDS[kind].permissionsKey, toAhp: {} };
   }
@@ -46,7 +46,7 @@ function placement(option: SessionConfigOption, kind: AgentKind): Placement {
     }
   }
   return { key: KEY_PREFIX + option.id, toAhp: {} };
-}
+};
 
 const toAhp = (where: Placement, value: ConfigValue): ConfigValue =>
   typeof value === "string" ? (where.toAhp[value] ?? value) : value;
@@ -71,21 +71,21 @@ const isModelConfig = (option: SessionConfigOption): boolean =>
 const isSessionConfig = (option: SessionConfigOption): boolean =>
   !isModel(option) && !isModelConfig(option);
 
-export function choices(
+export const choices = (
   option: SessionConfigOption,
-): SessionConfigSelectOption[] {
+): SessionConfigSelectOption[] => {
   if (option.type !== "select") {
     return [];
   }
   return option.options.flatMap(item =>
     "group" in item ? item.options : [item],
   );
-}
+};
 
-function property(
+const property = (
   option: SessionConfigOption,
   where: Placement = { key: option.id, toAhp: {} },
-): SessionConfigPropertySchema {
+): SessionConfigPropertySchema => {
   const common = {
     title: option.name,
     description: option.description ?? undefined,
@@ -105,52 +105,47 @@ function property(
       ? values.map(v => v.description ?? "")
       : undefined,
   };
-}
+};
 
-export function configSchema(
+export const configSchema = (
   options: SessionConfigOption[],
   kind: AgentKind,
-): SessionConfigSchema {
-  return {
-    type: "object",
-    properties: Object.fromEntries(
-      options.filter(isSessionConfig).map(o => {
-        const where = placement(o, kind);
-        return [where.key, property(o, where)];
-      }),
-    ),
-  };
-}
-
-export function configValues(
-  options: SessionConfigOption[],
-  kind: AgentKind,
-): Record<string, ConfigValue> {
-  return Object.fromEntries(
-    options.filter(isSessionConfig).map(o => {
+): SessionConfigSchema => ({
+  type: "object",
+  properties: options
+    .filter(isSessionConfig)
+    .reduce<SessionConfigSchema["properties"]>((properties, o) => {
       const where = placement(o, kind);
-      return [where.key, toAhp(where, o.currentValue)];
-    }),
-  );
-}
+      return { ...properties, [where.key]: property(o, where) };
+    }, {}),
+});
+
+export const configValues = (
+  options: SessionConfigOption[],
+  kind: AgentKind,
+): Record<string, ConfigValue> =>
+  options
+    .filter(isSessionConfig)
+    .reduce<Record<string, ConfigValue>>((values, o) => {
+      const where = placement(o, kind);
+      return { ...values, [where.key]: toAhp(where, o.currentValue) };
+    }, {});
 
 /** The ACP option and value an AHP session config entry stands for, if it
  *  names one with a value that option accepts. */
-export function resolveConfig(
+export const resolveConfig = (
   options: SessionConfigOption[],
   kind: AgentKind,
   key: string,
   value: unknown,
-): { option: SessionConfigOption; value: ConfigValue } | undefined {
-  for (const option of options.filter(isSessionConfig)) {
+): { option: SessionConfigOption; value: ConfigValue } | undefined =>
+  options.filter(isSessionConfig).flatMap(option => {
     const where = placement(option, kind);
     const acpValue = fromAhp(where, value);
-    if (where.key === key && accepts(option, acpValue)) {
-      return { option, value: acpValue };
-    }
-  }
-  return undefined;
-}
+    return where.key === key && accepts(option, acpValue)
+      ? [{ option, value: acpValue }]
+      : [];
+  })[0];
 
 interface ReasoningEfforts {
   values: string[];
@@ -159,23 +154,23 @@ interface ReasoningEfforts {
 
 /** The effort levels a bridge lists for one model entry of the `model`
  *  option, at `_meta.jetbrains.air.reasoningEfforts` (sent to AIR clients). */
-function reasoningEfforts(
+const reasoningEfforts = (
   entry: SessionConfigSelectOption,
-): ReasoningEfforts | undefined {
+): ReasoningEfforts | undefined => {
   const jetbrains = entry._meta?.jetbrains as
     { air?: { reasoningEfforts?: ReasoningEfforts } } | undefined;
   const efforts = jetbrains?.air?.reasoningEfforts;
   return Array.isArray(efforts?.values) ? efforts : undefined;
-}
+};
 
 /** The effort picker for a model with these levels. The session's option
  *  only lists the current model's levels; rows that aren't levels at all
  *  (Claude's "Default") are kept for every model. */
-function effortFor(
+const effortFor = (
   effort: SessionConfigOption,
   { values, recommended }: ReasoningEfforts,
   levels: Set<string>,
-): SessionConfigPropertySchema {
+): SessionConfigPropertySchema => {
   const known = choices(effort);
   const rows = [
     ...known.filter(v => !levels.has(v.value)),
@@ -192,13 +187,13 @@ function effortFor(
     currentValue: current as string,
     options: rows,
   });
-}
+};
 
 /** The agent's models, or undefined when it doesn't offer a choice. */
-export function modelsOf(
+export const modelsOf = (
   options: SessionConfigOption[],
   provider: string,
-): SessionModelInfo[] | undefined {
+): SessionModelInfo[] | undefined => {
   const model = options.find(isModel);
   const values = model ? choices(model) : [];
   const effort = options.find(isModelConfig);
@@ -226,30 +221,29 @@ export function modelsOf(
       configSchema: efforts && schema(effortFor(effort, efforts, levels)),
     };
   });
-}
+};
 
 /** The ACP option and value a `ModelSelection.config` entry stands for. */
-export function resolveModelConfig(
+export const resolveModelConfig = (
   options: SessionConfigOption[],
   key: string,
   value: unknown,
-): { option: SessionConfigOption; value: ConfigValue } | undefined {
+): { option: SessionConfigOption; value: ConfigValue } | undefined => {
   const effort = options.find(isModelConfig);
   return key === EFFORT_KEY && effort && accepts(effort, value)
     ? { option: effort, value }
     : undefined;
-}
+};
 
 export const modelOption = (
   options: SessionConfigOption[],
 ): SessionConfigOption | undefined => options.find(isModel);
 
 /** Whether `value` is one the option accepts. */
-export function accepts(
+export const accepts = (
   option: SessionConfigOption,
   value: unknown,
-): value is ConfigValue {
-  return option.type === "boolean"
+): value is ConfigValue =>
+  option.type === "boolean"
     ? typeof value === "boolean"
     : choices(option).some(v => v.value === value);
-}

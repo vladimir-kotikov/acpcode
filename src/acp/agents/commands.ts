@@ -7,14 +7,14 @@ import { KINDS } from "./kinds.ts";
 /** Read-only: says how to install the kind's agent CLI if it's missing, but
  *  never installs it. (The ACP bridge needs no check: it's installed on first
  *  connect.) */
-function missingCli(kind: AgentConfig["kind"]): string | undefined {
+const missingCli = (kind: AgentConfig["kind"]): string | undefined => {
   try {
     withAgentCli(kind, process.env);
     return undefined;
   } catch (err) {
     return (err as Error).message;
   }
-}
+};
 
 export const editAgentsConfigCommand = async () =>
   await vscode.commands.executeCommand(

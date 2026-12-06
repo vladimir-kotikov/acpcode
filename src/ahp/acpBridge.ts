@@ -69,6 +69,7 @@ import { KINDS, type ModelCall } from "../acp/agents/kinds.ts";
 import { agentProcessEnv } from "../acp/bridges.ts";
 import { toolMetaOf } from "../acp/toolMeta.ts";
 import type { Disposable, Output } from "../shared/events.ts";
+import { sequentially } from "../shared/sequentially.ts";
 import {
   TRIGGER_CHARACTERS,
   commandItems,
@@ -271,7 +272,7 @@ interface Binding extends Lane {
 
 /** The bridge's session index (`sessionIndex`) reports each row's activity
  *  and archive state in `_meta.jetbrains.air`. Without it, rows are idle. */
-export function rowStatus(info: SessionInfo): SessionStatus {
+export const rowStatus = (info: SessionInfo): SessionStatus => {
   const air = (
     info._meta?.jetbrains as
       { air?: { state?: string; archived?: boolean } } | undefined
@@ -285,7 +286,7 @@ export function rowStatus(info: SessionInfo): SessionStatus {
           ? SessionStatus.InputNeeded
           : SessionStatus.Idle;
   return air?.archived ? state | SessionStatus.IsArchived : state;
-}
+};
 
 /** Why Chat can't send to a chat something else runs. */
 const ownedNotice = (owner: string): string =>
@@ -309,7 +310,7 @@ const directoryUris = (binding: Binding): string[] =>
 /** `command` without a leading `cd` into `cwd`, which Claude starts most of
  *  its commands with. Chat's terminal card shows nothing but the command, so
  *  this hides the `cd` there too, as VS Code's own Copilot host does. */
-export function withoutCdInto(command: string, cwd: string): string {
+export const withoutCdInto = (command: string, cwd: string): string => {
   const match = /^cd ("[^"]*"|'[^']*'|\S+) *(?:&&|;|\r?\n)\s*(\S[\s\S]*)$/.exec(
     command,
   );
@@ -318,7 +319,7 @@ export function withoutCdInto(command: string, cwd: string): string {
       path.resolve(cwd)
     ? match[2]
     : command;
-}
+};
 
 /** A tool call's input as Chat takes it, if the update has one. Chat shows a
  *  terminal tool's card with the input's `command`, labelled with the call's
@@ -327,12 +328,12 @@ export function withoutCdInto(command: string, cwd: string): string {
  *  its intention is in, or `whole` input is, or it completes. A command
  *  starting with a `cd` into `cwd` is shown without it, unless no `cwd` is
  *  given: one asking for permission is shown as it will run. */
-function inputFields(
+const inputFields = (
   tracking: ToolCallTracking,
   rawInput: unknown,
   whole: boolean,
   cwd?: string,
-): { toolInput?: string; _meta?: Record<string, unknown> } {
+): { toolInput?: string; _meta?: Record<string, unknown> } => {
   if (rawInput === undefined) {
     return {};
   }
@@ -351,7 +352,7 @@ function inputFields(
     ...((whole || tracking.described || tracking.subagent) &&
       cardMeta(tracking)),
   };
-}
+};
 
 /** The card Chat shows a call as, beyond a plain tool's: a subagent's, or a
  *  terminal's. */
@@ -372,7 +373,7 @@ const cardMeta = (
 /** Takes a call's new title and kind. A shell call's title may be its whole
  *  command line, which Chat's terminal card shows anyway: its intention,
  *  once known, is the title and sticks. */
-function retitle(tracking: ToolCallTracking, call: ToolCallUpdate): void {
+const retitle = (tracking: ToolCallTracking, call: ToolCallUpdate): void => {
   tracking.kind = call.kind ?? tracking.kind;
   const { intention, subagent } = toolMetaOf(call);
   if (subagent) {
@@ -386,7 +387,7 @@ function retitle(tracking: ToolCallTracking, call: ToolCallUpdate): void {
   } else if (call.title && !tracking.described) {
     tracking.title = call.title;
   }
-}
+};
 
 /** A shell call's text content as Chat's terminal card shows it: as output.
  *  Text repeating its intention, which the card's title already has, isn't
@@ -398,11 +399,11 @@ const shellOutput = (
   tracking.described && text === tracking.title ? undefined : text;
 
 /** `promise`, or a rejection once `ms` have passed without it settling. */
-function withTimeout<T>(
+const withTimeout = <T>(
   promise: Promise<T>,
   ms: number,
   what: string,
-): Promise<T> {
+): Promise<T> => {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     promise,
@@ -413,7 +414,7 @@ function withTimeout<T>(
       );
     }),
   ]).finally(() => clearTimeout(timer));
-}
+};
 
 /** Why a subagent that ended unfinished did (see `ToolMeta.unfinished`). */
 const UNFINISHED_SUBAGENT = {
@@ -423,10 +424,10 @@ const UNFINISHED_SUBAGENT = {
 
 /** A failed tool call's own error: its text content, else its raw output's
  *  text — capped. */
-function failureText(
+const failureText = (
   tracking: ToolCallTracking,
   update: ToolCallUpdate,
-): string | undefined {
+): string | undefined => {
   const texts = (update.content ?? []).flatMap(item => {
     if (item.type !== "content" || item.content.type !== "text") {
       return [];
@@ -441,16 +442,16 @@ function failureText(
   if (!texts.length && typeof raw === "string") {
     texts.push(raw);
   } else if (!texts.length && Array.isArray(raw)) {
-    for (const item of raw) {
-      if (typeof item?.text === "string") {
-        texts.push(item.text);
-      }
-    }
+    texts.push(
+      ...raw.flatMap(item =>
+        typeof item?.text === "string" ? [item.text] : [],
+      ),
+    );
   }
   const text = texts.join("\n").trim();
   // A failed command's output can be huge; the result content has it whole.
   return text.length > 500 ? `${text.slice(0, 500)}…` : text || undefined;
-}
+};
 
 /** Content URIs of diff sides; see `storeContent`. */
 const CONTENT_SCHEME = "acpcode-content";
@@ -494,16 +495,14 @@ const MODEL_CALL_META = "vscode.modelCall";
 /** A turn's ACP usage as AHP's. VS Code counts cache reads within the input
  *  tokens; agents differ on that (Claude's input excludes the cache), but
  *  both bundled ones count every prompt token in the total. */
-function turnUsage(usage: Usage, totals?: ModelTotals[]): UsageInfo {
-  return {
-    ...(totals && { _meta: { turnTokenTotals: totals } }),
-    inputTokens: Math.max(0, usage.totalTokens - usage.outputTokens),
-    outputTokens: usage.outputTokens,
-    ...(typeof usage.cachedReadTokens === "number"
-      ? { cacheReadTokens: usage.cachedReadTokens }
-      : {}),
-  };
-}
+const turnUsage = (usage: Usage, totals?: ModelTotals[]): UsageInfo => ({
+  ...(totals && { _meta: { turnTokenTotals: totals } }),
+  inputTokens: Math.max(0, usage.totalTokens - usage.outputTokens),
+  outputTokens: usage.outputTokens,
+  ...(typeof usage.cachedReadTokens === "number"
+    ? { cacheReadTokens: usage.cachedReadTokens }
+    : {}),
+});
 
 /** A turn's per-model totals. VS Code's live token count is their output
  *  sum; without them it adds up every usage report's `outputTokens`. */
@@ -544,7 +543,7 @@ const SUBAGENTS_TURN_TEXT = "Waiting for background subagents.";
 
 /** What to tell the user when a turn stopped short; a normal end or a
  *  cancel needs no word. */
-function stopNotice(stopReason: StopReason): string | undefined {
+const stopNotice = (stopReason: StopReason): string | undefined => {
   switch (stopReason) {
     case "refusal":
       return "Stopped: the agent refused to continue.";
@@ -555,12 +554,12 @@ function stopNotice(stopReason: StopReason): string | undefined {
     default:
       return undefined;
   }
-}
+};
 
 /** VS Code-side attachments → the shape `AgentClient.prompt()` already
  *  knows how to turn into ACP content blocks. */
-function toAttachments(message: Message): Attachment[] {
-  return (message.attachments ?? []).flatMap((attachment): Attachment[] => {
+const toAttachments = (message: Message): Attachment[] =>
+  (message.attachments ?? []).flatMap((attachment): Attachment[] => {
     if (attachment.type === MessageAttachmentKind.Resource) {
       const lines: Pick<Attachment, "line" | "endLine"> = {};
       const range = attachment.selection?.range;
@@ -609,18 +608,17 @@ function toAttachments(message: Message): Attachment[] {
     }
     return [];
   });
-}
 
 /** What the host needs from wherever it runs: the extension reads these from
  *  VS Code settings and workspace folders. */
 export interface AgentHostEnvironment {
-  agents(): AgentConfig[];
+  agents: () => AgentConfig[];
   /** Folders whose sessions to list; the first one is the default cwd. */
-  folders(): string[];
+  folders: () => string[];
   /** Whether to list only the sessions of `folders()`, not every project's. */
-  filterByWorkspace(): boolean;
+  filterByWorkspace: () => boolean;
   /** How long a chat Chat stopped showing stays loaded; see `unload`. */
-  unloadAfterMs(): number;
+  unloadAfterMs: () => number;
   /** Last-seen ACP config options per agent name, persisted so model lists
    *  and config pickers are there before any of its sessions is opened. */
   configCache: JsonCache<SessionConfigOption[]>;
@@ -635,8 +633,8 @@ export interface AgentHostEnvironment {
 
 /** A persisted per-key record. */
 export interface JsonCache<T> {
-  load(): Record<string, T>;
-  save(cache: Record<string, T>): void;
+  load: () => Record<string, T>;
+  save: (cache: Record<string, T>) => void;
 }
 
 /** Exposes the configured ACP agents through an `AhpServer`, so VS Code's
@@ -828,12 +826,15 @@ export class AcpAgentHost implements Disposable {
       await this.setOption(binding, model, message.model.id);
     }
     // Looked up again after each change: the agent may change the list.
-    for (const [key, value] of Object.entries(message.model?.config ?? {})) {
-      const target = resolveModelConfig(options(), key, value);
-      if (target) {
-        await this.setOption(binding, target.option, target.value);
-      }
-    }
+    await sequentially(
+      Object.entries(message.model?.config ?? {}),
+      async ([key, value]) => {
+        const target = resolveModelConfig(options(), key, value);
+        if (target) {
+          await this.setOption(binding, target.option, target.value);
+        }
+      },
+    );
   }
 
   /** Runs `call` on the session's connection if the bridge has a session
@@ -866,22 +867,22 @@ export class AcpAgentHost implements Disposable {
       session: sessionUri,
       changes: { workingDirectories: state.workingDirectories },
     });
-    for (const chat of this.chatsOf(sessionUri)) {
+    this.chatsOf(sessionUri)
       // Adding a directory the session has, or removing one it lacks, is
       // nothing to tell the agent (and resuming rebuilds its session).
-      if (
-        chat.additionalDirectories.length === rest.length &&
-        chat.additionalDirectories.every((dir, i) => dir === rest[i])
-      ) {
-        continue;
-      }
-      if (chat.turnId) {
-        // Resuming rebuilds the agent's session, which ends a running turn.
-        chat.directoriesDirty = true;
-      } else {
-        void this.applyDirectories(chat);
-      }
-    }
+      .filter(
+        chat =>
+          chat.additionalDirectories.length !== rest.length ||
+          chat.additionalDirectories.some((dir, i) => dir !== rest[i]),
+      )
+      .forEach(chat => {
+        if (chat.turnId) {
+          // Resuming rebuilds the agent's session, which ends a running turn.
+          chat.directoriesDirty = true;
+        } else {
+          void this.applyDirectories(chat);
+        }
+      });
   }
 
   private applyDirectories(binding: Binding): Promise<void> {
@@ -989,7 +990,7 @@ export class AcpAgentHost implements Disposable {
     }
     try {
       await this.whenReady(binding);
-      for (const [key, value] of Object.entries(config)) {
+      await sequentially(Object.entries(config), async ([key, value]) => {
         const target = resolveConfig(
           binding.configOptions ?? [],
           binding.agent.kind,
@@ -999,7 +1000,7 @@ export class AcpAgentHost implements Disposable {
         if (target) {
           await this.setOption(binding, target.option, target.value);
         }
-      }
+      });
     } catch (err) {
       this.output.appendLine(`[config] ${describeError(err)}`);
     }
@@ -1046,11 +1047,11 @@ export class AcpAgentHost implements Disposable {
       // A restarted bridge has no subscriptions; the next listing makes them.
       client.onConnectionStateChanged(({ state }) => {
         if (state !== "connected") {
-          for (const key of this.watchedLists) {
+          this.watchedLists.forEach(key => {
             if (key.startsWith(`${agentName}\0`)) {
               this.watchedLists.delete(key);
             }
-          }
+          });
         }
       });
       client.onPermissionRequest(request => {
@@ -1121,12 +1122,12 @@ export class AcpAgentHost implements Disposable {
   async bridgesChanged(): Promise<void> {
     this.unindexed.clear(); // an updated bridge may have a session index now
     const agents = this.env.agents().filter(a => this.unlisted.has(a.name));
-    for (const summary of await this.listAgents(agents)) {
+    (await this.listAgents(agents)).forEach(summary =>
       this.server.notify("root/sessionAdded", {
         channel: ROOT_CHANNEL,
         summary,
-      });
-    }
+      }),
+    );
   }
 
   private async listAgents(agents: AgentConfig[]): Promise<SessionSummary[]> {
@@ -1185,22 +1186,28 @@ export class AcpAgentHost implements Disposable {
     info: SessionInfo,
     listed: Map<string, SessionInfo>,
   ): string | undefined {
-    let root: string | undefined;
-    const seen = new Set([info.sessionId]);
-    for (let id = forkedFrom(info); id && !seen.has(id);) {
-      seen.add(id);
+    const walk = (
+      id: string | undefined,
+      root: string | undefined,
+      seen: Set<string>,
+    ): string | undefined => {
+      if (!id || seen.has(id)) {
+        return root;
+      }
       const live = this.byAcpSession.get(`${agent.name}\0${id}`);
       if (live) {
         return live.sessionUri;
       }
       const row = listed.get(id);
-      if (!row) {
-        break;
-      }
-      root = `ahp-session:/${providerId(agent)}/${encodeURIComponent(id)}`;
-      id = forkedFrom(row);
-    }
-    return root;
+      return row
+        ? walk(
+            forkedFrom(row),
+            `ahp-session:/${providerId(agent)}/${encodeURIComponent(id)}`,
+            seen.add(id),
+          )
+        : root;
+    };
+    return walk(forkedFrom(info), undefined, new Set([info.sessionId]));
   }
 
   /** A listed fork as a chat of `sessionUri` — e.g. one made before the host
@@ -1363,9 +1370,9 @@ export class AcpAgentHost implements Disposable {
   }
 
   private onListChanges(agent: AgentConfig, changes: SessionListChanges): void {
-    for (const info of changes.sessions) {
+    changes.sessions.forEach(info => {
       if (this.wasDeleted(agent, info.sessionId)) {
-        continue;
+        return;
       }
       const live = this.byAcpSession.get(`${agent.name}\0${info.sessionId}`);
       // A row without its state (no session index) says nothing.
@@ -1385,12 +1392,12 @@ export class AcpAgentHost implements Disposable {
         // A forked chat isn't a row of the session list.
         this.mirrorChatRow(live, rowStatus(info));
         this.refreshWatched(live);
-        continue;
+        return;
       }
       const forkOf = live ? undefined : this.forkRoot(agent, info, new Map());
       if (forkOf) {
         this.addChat(this.bindForkRow(agent, info, forkOf));
-        continue;
+        return;
       }
       const known =
         live ??
@@ -1425,8 +1432,8 @@ export class AcpAgentHost implements Disposable {
           summary,
         });
       }
-    }
-    for (const sessionId of changes.removed) {
+    });
+    changes.removed.forEach(sessionId => {
       const gone =
         this.byAcpSession.get(`${agent.name}\0${sessionId}`) ??
         this.bindings.get(
@@ -1445,7 +1452,7 @@ export class AcpAgentHost implements Disposable {
         delete this.directories[key];
         this.saveDirectories();
       }
-    }
+    });
   }
 
   private summary(
@@ -1466,7 +1473,7 @@ export class AcpAgentHost implements Disposable {
     };
   }
 
-  private chatSummary(chat: Binding): ChatSummary {
+  private chatSummary = (chat: Binding): ChatSummary => {
     const status = chat.listedStatus ?? SessionStatus.Idle;
     return {
       resource: chat.chatUri,
@@ -1482,7 +1489,7 @@ export class AcpAgentHost implements Disposable {
         origin: { kind: ChatOriginKind.Fork, ...chat.origin },
       }),
     };
-  }
+  };
 
   private sessionState(binding: Binding): SessionState {
     const { title } = binding;
@@ -1519,11 +1526,11 @@ export class AcpAgentHost implements Disposable {
   /** A session's chats, its first one first. */
   private chatsOf(sessionUri: string): Binding[] {
     const chats = new Map<string, Binding>();
-    for (const binding of this.bindings.values()) {
+    this.bindings.forEach(binding => {
       if (binding.sessionUri === sessionUri) {
         chats.set(binding.chatUri, binding);
       }
-    }
+    });
     return [...chats.values()].sort(
       (a, b) => Number(b.primary) - Number(a.primary),
     );
@@ -1554,19 +1561,17 @@ export class AcpAgentHost implements Disposable {
     });
   }
 
-  private chatState(binding: Binding): ChatState {
-    return {
-      resource: binding.chatUri,
-      title: binding.title,
-      status: SessionStatus.Idle,
-      modifiedAt: binding.modifiedAt,
-      turns: [],
-      ...(binding.owner && { interactivity: ChatInteractivity.ReadOnly }),
-      ...(binding.origin && {
-        origin: { kind: ChatOriginKind.Fork, ...binding.origin },
-      }),
-    };
-  }
+  private chatState = (binding: Binding): ChatState => ({
+    resource: binding.chatUri,
+    title: binding.title,
+    status: SessionStatus.Idle,
+    modifiedAt: binding.modifiedAt,
+    turns: [],
+    ...(binding.owner && { interactivity: ChatInteractivity.ReadOnly }),
+    ...(binding.origin && {
+      origin: { kind: ChatOriginKind.Fork, ...binding.origin },
+    }),
+  });
 
   /** Branches a chat off at a completed turn: forks the ACP session at that
    *  turn's last agent message, then loads the fork so its history replays
@@ -1679,13 +1684,10 @@ export class AcpAgentHost implements Disposable {
 
   /** The chat holding the call `toolCallId`: a subagent's, or the binding's
    *  own. */
-  private laneHolding(binding: Binding, toolCallId: string): Lane {
-    return (
-      [...(binding.subagents?.values() ?? [])].find(lane =>
-        lane.toolCalls.has(toolCallId),
-      ) ?? binding
-    );
-  }
+  private laneHolding = (binding: Binding, toolCallId: string): Lane =>
+    [...(binding.subagents?.values() ?? [])].find(lane =>
+      lane.toolCalls.has(toolCallId),
+    ) ?? binding;
 
   /** A read-only chat for the subagent the call `toolCallId` runs, which
    *  Chat shows within that call's card, as with its own hosts. */
@@ -1723,7 +1725,7 @@ export class AcpAgentHost implements Disposable {
 
   /** Forgets a chat's subagent chats along with it. */
   private dropSubagents(binding: Binding): void {
-    for (const lane of binding.subagents?.values() ?? []) {
+    binding.subagents?.forEach(lane => {
       this.subagentChats.delete(lane.chatUri);
       this.forgetContents(lane.chatUri);
       this.server.delete(lane.chatUri);
@@ -1733,7 +1735,7 @@ export class AcpAgentHost implements Disposable {
           chat: lane.chatUri,
         });
       }
-    }
+    });
     binding.subagents = undefined;
   }
 
@@ -1753,11 +1755,11 @@ export class AcpAgentHost implements Disposable {
   }
 
   private forgetContents(chatUri: string): void {
-    for (const [uri, content] of this.contents) {
+    this.contents.forEach((content, uri) => {
       if (content.chat === chatUri) {
         this.contents.delete(uri);
       }
-    }
+    });
   }
 
   /** Forgets a forked chat on this host; its ACP session stays listed. */
@@ -1992,12 +1994,12 @@ export class AcpAgentHost implements Disposable {
       listing = this.listAgents([agent])
         .then(summaries => {
           if (missed && !this.unlisted.has(agent.name)) {
-            for (const summary of summaries) {
+            summaries.forEach(summary =>
               this.server.notify("root/sessionAdded", {
                 channel: ROOT_CHANNEL,
                 summary,
-              });
-            }
+              }),
+            );
           }
         })
         .finally(() => this.restoring.delete(agent.name));
@@ -2438,9 +2440,7 @@ export class AcpAgentHost implements Disposable {
   /** Forgets the session on this host only — the agent keeps its transcript,
    *  so it shows up again on the next listing. */
   private disposeSession(sessionUri: string): null {
-    for (const chat of this.chatsOf(sessionUri)) {
-      this.releaseChat(chat);
-    }
+    this.chatsOf(sessionUri).forEach(chat => this.releaseChat(chat));
     this.bindings.delete(sessionUri);
     this.server.delete(sessionUri);
     this.server.notify("root/sessionRemoved", {
@@ -2685,11 +2685,8 @@ export class AcpAgentHost implements Disposable {
   ): Promise<void> {
     this.beginTurn(binding, turnId);
     const previous = binding.run;
-    let settle!: () => void;
-    const run: Run = {
-      turnId,
-      settled: new Promise(resolve => (settle = resolve)),
-    };
+    const { promise: settled, resolve } = Promise.withResolvers<void>();
+    const run: Run = { turnId, settled };
     binding.run = run;
     let completed = false;
     binding.prompted = true;
@@ -2776,13 +2773,13 @@ export class AcpAgentHost implements Disposable {
           ),
         ].filter(notice => notice !== undefined);
         if (binding.turnId === run.turnId) {
-          for (const content of notices) {
+          notices.forEach(content =>
             this.server.dispatch(binding.chatUri, {
               type: ActionType.ChatResponsePart,
               turnId: run.turnId,
               part: { kind: ResponsePartKind.SystemNotification, content },
-            });
-          }
+            }),
+          );
         }
         this.endTurn(binding, ActionType.ChatTurnComplete, run.turnId);
         completed = true;
@@ -2808,7 +2805,7 @@ export class AcpAgentHost implements Disposable {
       if (binding.run === run) {
         binding.run = undefined;
       }
-      settle();
+      resolve();
       if (run.steered) {
         // Handed to the agent, but its turn didn't complete.
         this.server.dispatch(binding.chatUri, {
@@ -2986,9 +2983,9 @@ export class AcpAgentHost implements Disposable {
       message: steered.message,
       queuedMessageId: steered.id,
     });
-    for (const { request, answers } of open) {
-      this.askInput(binding, request, answers);
-    }
+    open.forEach(({ request, answers }) =>
+      this.askInput(binding, request, answers),
+    );
     this.steer(binding); // one that replaced it meanwhile
   }
 
@@ -3061,16 +3058,13 @@ export class AcpAgentHost implements Disposable {
     binding.agentTurn = false;
     binding.idle?.();
     const runsOn = ended === ActionType.ChatTurnComplete && !failed;
-    for (const lane of liveSubagents(binding)) {
-      const background = this.inBackground(binding, lane);
-      if (background ? cancelled : !runsOn) {
-        this.endBackground(binding, lane, ended, failed);
-      }
-    }
+    liveSubagents(binding)
+      .filter(lane => (this.inBackground(binding, lane) ? cancelled : !runsOn))
+      .forEach(lane => this.endBackground(binding, lane, ended, failed));
     // Chat can't answer them now; the agent stops waiting.
-    for (const input of binding.inputs?.values() ?? []) {
-      this.answerInput(binding, input, { action: "cancel" });
-    }
+    binding.inputs?.forEach(input =>
+      this.answerInput(binding, input, { action: "cancel" }),
+    );
     binding.inputs?.clear();
     binding.signingIn?.abort();
     if (binding.directoriesDirty) {
@@ -3096,12 +3090,12 @@ export class AcpAgentHost implements Disposable {
 
   // --- ACP → AHP mapping -----------------------------------------------------
 
-  private beginTurn(lane: Lane, turnId: string): void {
+  private beginTurn = (lane: Lane, turnId: string): void => {
     lane.turnId = turnId;
     lane.turnStartedAt = Date.now();
     lane.markdownPartId = undefined;
     lane.reasoningPartId = undefined;
-  }
+  };
 
   /** Where a tool call or text goes, and the turn there: a subagent's go
    *  to its chat, where a turn runs while the subagent does. None for a
@@ -3203,27 +3197,25 @@ export class AcpAgentHost implements Disposable {
   }
 
   /** The card of a call that ran a subagent links to the subagent's chat. */
-  private subagentLink(lane: Lane, tracking: ToolCallTracking) {
-    return {
-      type: ToolResultContentType.Subagent as const,
-      resource: lane.chatUri,
-      title: tracking.title,
-    };
-  }
+  private subagentLink = (lane: Lane, tracking: ToolCallTracking) => ({
+    type: ToolResultContentType.Subagent as const,
+    resource: lane.chatUri,
+    title: tracking.title,
+  });
 
   /** Moves the subagents still running at the end of turn `turnId` to the
    *  background: the agent answered without waiting for them. Their cards
    *  complete (ending the turn would cancel them), and the chat lists them as
    *  its background work until they end (see `updateToolCall`). */
   private toBackground(binding: Binding, turnId: string): void {
-    for (const [id, tracking] of binding.toolCalls) {
+    binding.toolCalls.forEach((tracking, id) => {
       const lane = binding.subagents?.get(id);
       if (
         tracking.turnId !== turnId ||
         tracking.phase === "done" ||
         !lane?.turnId
       ) {
-        continue;
+        return;
       }
       tracking.phase = "done";
       tracking.background = true;
@@ -3243,7 +3235,7 @@ export class AcpAgentHost implements Disposable {
         },
       });
       this.listInBackground(binding, lane, tracking);
-    }
+    });
   }
 
   private listInBackground(
@@ -3742,12 +3734,13 @@ export class AcpAgentHost implements Disposable {
             contentType: "text/plain",
           },
         });
-        let added = 0;
-        let removed = 0;
-        for (const change of diffLines(item.oldText ?? "", item.newText)) {
-          added += change.added ? (change.count ?? 0) : 0;
-          removed += change.removed ? (change.count ?? 0) : 0;
-        }
+        const changes = diffLines(item.oldText ?? "", item.newText);
+        const lines = (kind: "added" | "removed") =>
+          changes
+            .filter(change => change[kind])
+            .reduce((sum, change) => sum + (change.count ?? 0), 0);
+        const added = lines("added");
+        const removed = lines("removed");
         return [
           {
             type: ToolResultContentType.FileEdit,

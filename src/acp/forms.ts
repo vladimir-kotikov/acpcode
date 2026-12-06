@@ -67,7 +67,7 @@ export interface FormRequest {
   _meta?: Record<string, unknown> | null;
 }
 
-export function plainForm(request: FormRequest): Form {
+export const plainForm = (request: FormRequest): Form => {
   const { properties, required } = request.requestedSchema;
   return {
     message: request.message,
@@ -79,14 +79,14 @@ export function plainForm(request: FormRequest): Form {
       required: required?.includes(key) ?? false,
     })),
   };
-}
+};
 
 /** `form` with each select asked together with the text question
  *  `freeTextOf` names for it, which then takes its typed answer. */
-export function withFreeText(
+export const withFreeText = (
   form: Form,
   freeTextOf: (select: Question) => string | undefined,
-): Form {
+): Form => {
   const byKey = new Map(form.questions.map(q => [q.key, q]));
   const folded = new Set<string>();
   const questions = form.questions.map(question => {
@@ -103,4 +103,4 @@ export function withFreeText(
     ...form,
     questions: questions.filter(question => !folded.has(question.key)),
   };
-}
+};

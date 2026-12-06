@@ -17,13 +17,13 @@ export interface RpcMessage {
   error?: { code: number; message: string; data?: unknown };
 }
 
-export function fakeAgent(
+export const fakeAgent = (
   t: TestContext,
   handle: (message: RpcMessage, send: (message: RpcMessage) => void) => void,
   agentCapabilities: object = {},
   /** More of `initialize`'s result, e.g. `authMethods`. */
   initializeResult: object = {},
-): string {
+): string => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-agent-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const script = path.join(dir, "agent.mjs");
@@ -48,4 +48,4 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
 `,
   );
   return script;
-}
+};

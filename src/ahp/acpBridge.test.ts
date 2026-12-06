@@ -14,11 +14,11 @@ import {
   ChatInputResponseKind,
   ChatInteractivity,
   ChatSourceKind,
-  PendingMessageKind,
-  ResponsePartKind,
   type ChatState,
   type FileEdit,
+  PendingMessageKind,
   type ResponsePart,
+  ResponsePartKind,
   type SessionChatSummary,
   type SessionState,
   SessionStatus,
@@ -34,11 +34,11 @@ import type {
   SessionListChanges,
   SteeringResponse,
 } from "../acp/agentClient.ts";
-import type { ModelCall, ModelCallEvent } from "../acp/agents/kinds.ts";
 import type { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
-import { AcpAgentHost, isPromptTitle, withoutCdInto } from "./acpBridge.ts";
+import type { ModelCall, ModelCallEvent } from "../acp/agents/kinds.ts";
 import { fakeClaude, fakeCodex, waitFor } from "../acp/fakeClaude.test-util.ts";
+import { AcpAgentHost, isPromptTitle, withoutCdInto } from "./acpBridge.ts";
 import type { AhpServerHooks } from "./server.ts";
 
 const agent: AgentConfig = {
@@ -54,7 +54,7 @@ const SESSION = "ahp-session:/acp-claude/s1";
 const CHAT = "ahp-chat:/acp-claude/s1";
 
 /** A bridge whose `s1` replays one turn ending in agent message `m1`. */
-function setup(
+const setup = (
   directories: Record<string, string[]> = {},
   {
     indexed = true,
@@ -112,7 +112,7 @@ function setup(
     /** Whether the agent offers `_session/read`. */
     canRead?: boolean;
   } = {},
-) {
+) => {
   const theAgent = {
     ...agent,
     name: agentKind === "codex" ? "Codex" : agent.name,
@@ -343,7 +343,7 @@ function setup(
   const listChanged = (changes: Partial<SessionListChanges>) =>
     (
       host as unknown as {
-        onListChanges(a: AgentConfig, c: SessionListChanges): void;
+        onListChanges: (a: AgentConfig, c: SessionListChanges) => void;
       }
     ).onListChanges(theAgent, {
       subscriptionId: "sub",
@@ -379,7 +379,7 @@ function setup(
     history,
     rewrite,
   };
-}
+};
 
 const row = (sessionId: string, title?: string): SessionInfo => ({
   sessionId,
@@ -387,7 +387,7 @@ const row = (sessionId: string, title?: string): SessionInfo => ({
   title,
 });
 
-const settle = () => new Promise(resolve => setImmediate(resolve));
+const settle = () => new Promise(setImmediate);
 
 test("list changes add, update and remove session rows", () => {
   const { notified, saved, listChanged } = setup({
@@ -429,10 +429,12 @@ test("the primary working directory can't be removed or replaced", async () => {
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(SESSION);
 
-  for (const type of [
-    ActionType.SessionWorkingDirectoryRemoved,
-    ActionType.SessionWorkingDirectoryReplaced,
-  ] as const) {
+  (
+    [
+      ActionType.SessionWorkingDirectoryRemoved,
+      ActionType.SessionWorkingDirectoryReplaced,
+    ] as const
+  ).forEach(type =>
     assert.match(
       clientAction(SESSION, {
         type,
@@ -442,8 +444,8 @@ test("the primary working directory can't be removed or replaced", async () => {
         }),
       } as StateAction) ?? "",
       /primary working directory/,
-    );
-  }
+    ),
+  );
   assert.equal(
     clientAction(SESSION, {
       type: ActionType.SessionWorkingDirectoryRemoved,
@@ -616,11 +618,11 @@ const listSessions = (hooks: AhpServerHooks) =>
   (hooks.handlers.listSessions as () => Promise<{ items: Listed[] }>)();
 
 /** The chats of `session` as Chat's list last heard of them. */
-function lastCatalog(
+const lastCatalog = (
   items: Listed[],
   notified: { method: string; params: Record<string, unknown> }[],
   session: string,
-): SessionChatSummary[] {
+): SessionChatSummary[] => {
   const changed = notified.findLast(
     n =>
       n.method === "root/sessionSummaryChanged" &&
@@ -630,7 +632,7 @@ function lastCatalog(
   return changed
     ? (changed.params.changes as { chats: SessionChatSummary[] }).chats
     : items.find(i => i.resource === session)!.chats;
-}
+};
 
 test("listed forks are chats of their earliest listed ancestor's session", async () => {
   const { host, hooks, listed } = setup();
@@ -920,7 +922,7 @@ test("deleting a session deletes its chats' ACP sessions, not an unsent draft", 
 });
 
 /** `s1` listed and open, with a fork `fork-1` of its turn. */
-async function withFork(t: ReturnType<typeof setup>) {
+const withFork = async (t: ReturnType<typeof setup>) => {
   t.listChanged({ sessions: [row("s1")] });
   await t.hooks.materialize(CHAT);
   const [turn] = (t.host.server.stateOf(CHAT) as ChatState).turns;
@@ -929,7 +931,7 @@ async function withFork(t: ReturnType<typeof setup>) {
     chat: "ahp-chat:/fork",
     source: { kind: ChatSourceKind.Fork, chat: CHAT, turnId: turn.id },
   });
-}
+};
 
 const deleted = (calls: { method: string; args: unknown[] }[]) =>
   calls.filter(c => c.method === "deleteSession").map(c => c.args);
@@ -983,14 +985,14 @@ test("a session deleted during its unanswered first turn is deleted on the agent
 });
 
 /** A bridge listing `s1`, open, whose `claude agents` job is `abc12345`. */
-async function withJob(ctx: TestContext, options = {}) {
+const withJob = async (ctx: TestContext, options = {}) => {
   const claude = fakeClaude(ctx);
   claude.job("abc12345", JSON.stringify({ sessionId: "s1" }));
   const t = setup({}, { claudeEnv: claude.env, ...options });
   t.listChanged({ sessions: [row("s1")] });
   await t.hooks.materialize(CHAT);
   return { ...t, claude };
-}
+};
 
 test("archiving a session removes its claude agents job once", async ctx => {
   const { claude, clientAction } = await withJob(ctx);
@@ -1068,7 +1070,7 @@ test("a plain approve or deny picks the one-time option, never an always one", a
 });
 
 /** A new session's chat with turn `t1` running. */
-async function withRunningTurn(options: Parameters<typeof setup>[1] = {}) {
+const withRunningTurn = async (options: Parameters<typeof setup>[1] = {}) => {
   const t = setup({}, options);
   const provider = `acp-${options.agentKind ?? "claude"}`;
   const draft = `ahp-session:/${provider}/draft`;
@@ -1095,7 +1097,7 @@ async function withRunningTurn(options: Parameters<typeof setup>[1] = {}) {
   const prompted = () =>
     t.calls.filter(c => c.method === "prompt").map(c => c.args[1]);
   return { ...t, draft, chat, pend, state, prompted };
-}
+};
 
 test("a queued message runs as the next turn once the running one completes", async () => {
   const t = await withRunningTurn();
@@ -1456,10 +1458,9 @@ test("a steering message taken during a tool call waits for it to finish", async
 });
 
 test("a cancelled turn doesn't run the queue when its steering message is back", async () => {
-  let answer!: (response: SteeringResponse) => void;
-  const t = await withRunningTurn({
-    steering: new Promise(resolve => (answer = resolve)),
-  });
+  const { promise: steering, resolve: answer } =
+    Promise.withResolvers<SteeringResponse>();
+  const t = await withRunningTurn({ steering });
   t.pend(PendingMessageKind.Queued, "q1", "second");
   t.pend(PendingMessageKind.Steering, "s1", "also this");
   await settle();
@@ -1483,15 +1484,18 @@ test("a cancelled turn doesn't run the queue when its steering message is back",
 });
 
 test("a message queued while the history replays runs after it", async () => {
-  let pend = () => {};
-  const t = setup({}, { duringLoad: () => pend() });
-  pend = () =>
-    t.clientAction(CHAT, {
-      type: ActionType.ChatPendingMessageSet,
-      kind: PendingMessageKind.Queued,
-      id: "q1",
-      message: { text: "later" },
-    } as StateAction);
+  const t = setup(
+    {},
+    {
+      duringLoad: () =>
+        t.clientAction(CHAT, {
+          type: ActionType.ChatPendingMessageSet,
+          kind: PendingMessageKind.Queued,
+          id: "q1",
+          message: { text: "later" },
+        } as StateAction),
+    },
+  );
   t.listChanged({ sessions: [row("s1")] });
 
   await t.hooks.materialize(CHAT);
@@ -1779,13 +1783,13 @@ test("a turn the agent starts on its own gets its model calls' usage too", async
 
 /** A prompt whose first turn made a model call and a steering message the
  *  agent took, which runs on as a turn of its own. */
-async function withSteeredTurn() {
+const withSteeredTurn = async () => {
   const t = await withRunningTurn({ steering: { outcome: "injected" } });
   t.finishModelCall("draft", modelCall("msg_1", 40));
   t.pend(PendingMessageKind.Steering, "s1", "also this");
   await settle();
   return t;
-}
+};
 const promptUsage = {
   inputTokens: 10,
   cachedReadTokens: 700,
@@ -1882,10 +1886,17 @@ test("a turn without token usage reports none", async () => {
 });
 
 test("context window usage sent while a session loads shows once it opens", async () => {
-  let report = () => {};
-  const t = setup({}, { duringLoad: () => report() });
-  report = () =>
-    t.replay("s1", { sessionUpdate: "usage_update", used: 900, size: 1000 });
+  const t = setup(
+    {},
+    {
+      duringLoad: () =>
+        t.replay("s1", {
+          sessionUpdate: "usage_update",
+          used: 900,
+          size: 1000,
+        }),
+    },
+  );
   t.listChanged({ sessions: [row("s1")] });
 
   await t.hooks.materialize(CHAT);
@@ -2891,7 +2902,7 @@ test("a shell command's card shows its output, not text repeating its intention"
 
 /** A running turn whose agent started a subagent with the call `a1`, as
  *  `foldSubagent` makes it of the subagent's launch. */
-async function withSubagent() {
+const withSubagent = async () => {
   const t = await withRunningTurn();
   t.replay("draft", {
     sessionUpdate: "tool_call",
@@ -2916,7 +2927,7 @@ async function withSubagent() {
       c => c.resource === subagentChat,
     );
   return { ...t, subagentChat, toolCallsOf, subagentState, catalogEntry };
-}
+};
 
 test("a subagent's tool calls run in its own chat, which its call's card shows", async () => {
   const t = await withSubagent();
@@ -3978,12 +3989,11 @@ test("cancelling a turn that isn't the running one leaves the running one be", a
 });
 
 test("a load's history settles once the agent says it has replayed, not when it answers", async () => {
-  let replay!: ReturnType<typeof setup>["replay"];
   const t = setup(
     {},
     {
       afterReplay: () => {
-        replay("s1", {
+        t.replay("s1", {
           sessionUpdate: "session_info_update",
           _meta: { jetbrains: { air: { loadReplayEnd: true } } },
         });
@@ -3991,7 +4001,6 @@ test("a load's history settles once the agent says it has replayed, not when it 
       },
     },
   );
-  replay = t.replay;
   t.host.loadTimeoutMs = 100;
   t.listChanged({ sessions: [row("s1")] });
 
@@ -4471,11 +4480,9 @@ test("a chat running a turn when Chat stops showing it is closed once the turn e
 });
 
 test("a left chat opened again while the agent closes it loads once that's done", async () => {
-  let finishClose!: () => void;
-  const { hooks, calls, listChanged } = setup(
-    {},
-    { closing: new Promise<void>(resolve => (finishClose = resolve)) },
-  );
+  const { promise: closing, resolve: finishClose } =
+    Promise.withResolvers<void>();
+  const { hooks, calls, listChanged } = setup({}, { closing });
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
   const loads = () => calls.filter(c => c.method === "loadSession").length;

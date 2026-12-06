@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { TestContext } from "node:test";
 
-export function fakeClaude(t: TestContext, failOn?: "stop" | "rm") {
+export const fakeClaude = (t: TestContext, failOn?: "stop" | "rm") => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-jobs-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, "log");
@@ -24,7 +24,7 @@ export function fakeClaude(t: TestContext, failOn?: "stop" | "rm") {
     env: { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_EXECUTABLE: cli },
     /** Registers this process as a `claude` running `sessionId`, as a
      *  terminal or background one does; answers how to unregister it. */
-    running(sessionId: string, kind: "bg" | "interactive" = "bg") {
+    running: (sessionId: string, kind: "bg" | "interactive" = "bg") => {
       const file = path.join(dir, "sessions", `${process.pid}.json`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(
@@ -39,7 +39,7 @@ export function fakeClaude(t: TestContext, failOn?: "stop" | "rm") {
       return () => fs.rmSync(file);
     },
     /** Adds a job dir whose `state.json` is `state`. */
-    job(id: string, state: string) {
+    job: (id: string, state: string) => {
       fs.mkdirSync(path.join(dir, "jobs", id), { recursive: true });
       fs.writeFileSync(path.join(dir, "jobs", id, "state.json"), state);
     },
@@ -54,11 +54,11 @@ export function fakeClaude(t: TestContext, failOn?: "stop" | "rm") {
             .map(line => line.replace(`${dir} `, ""))
         : [],
   };
-}
+};
 
 /** A stand-in `codex` CLI for tests: it logs each call's args and keeps
  *  what came on stdin, then runs `body` (shell lines; `$*` has the args). */
-export function fakeCodex(t: TestContext, ...body: string[]) {
+export const fakeCodex = (t: TestContext, ...body: string[]) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, "log");
@@ -80,15 +80,22 @@ export function fakeCodex(t: TestContext, ...body: string[]) {
     /** What the last call read from stdin. */
     stdin: () => fs.readFileSync(path.join(dir, "stdin"), "utf8"),
   };
-}
+};
 
 /** Polls `done` until it holds; for work spanning processes and fs calls. */
-export async function waitFor(done: () => boolean, ms = 5000): Promise<void> {
+export const waitFor = async (
+  done: () => boolean,
+  ms = 5000,
+): Promise<void> => {
   const deadline = Date.now() + ms;
-  while (!done()) {
-    if (Date.now() > deadline) {
-      throw new Error("timed out");
+  const poll = (): Promise<void> => {
+    if (done()) {
+      return Promise.resolve();
     }
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-}
+    if (Date.now() > deadline) {
+      return Promise.reject(new Error("timed out"));
+    }
+    return new Promise(resolve => setTimeout(resolve, 10)).then(poll);
+  };
+  return poll();
+};

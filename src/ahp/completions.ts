@@ -21,18 +21,36 @@ interface Token {
   rangeEnd: number;
 }
 
-const isSpace = (ch: string | undefined): boolean =>
-  ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+/** A word starting with one of `triggers` being typed at the cursor: the
+ *  trigger at the start of a word, nothing but the word between it and the
+ *  cursor. */
+const wordToken = (
+  text: string,
+  offset: number,
+  triggers: string,
+): (Token & { trigger: string }) | undefined => {
+  const match = new RegExp(
+    `(?<=^|[ \\t\\n\\r])([${triggers}])[^ \\t\\n\\r${triggers}]*$`,
+  ).exec(text.slice(0, offset));
+  return match
+    ? {
+        trigger: match[1],
+        typed: match[0].slice(1),
+        rangeStart: match.index,
+        rangeEnd: offset,
+      }
+    : undefined;
+};
 
 /** A `/word` being typed at the cursor; `first` if it's the input's first
  *  word, the only place a command runs. */
-export function slashToken(
+export const slashToken = (
   text: string,
   offset: number,
-): (Token & { first: boolean }) | undefined {
+): (Token & { first: boolean }) | undefined => {
   const token = wordToken(text, offset, "/");
   return token && { ...token, first: !text.slice(0, token.rangeStart).trim() };
-}
+};
 
 /** An `@file` / `#file` mention being typed at the cursor. */
 export const mentionToken = (
@@ -40,33 +58,9 @@ export const mentionToken = (
   offset: number,
 ): (Token & { trigger: string }) | undefined => wordToken(text, offset, "@#");
 
-/** A word starting with one of `triggers` being typed at the cursor. */
-function wordToken(
-  text: string,
-  offset: number,
-  triggers: string,
-): (Token & { trigger: string }) | undefined {
-  for (let i = offset - 1; i >= 0; i--) {
-    if (isSpace(text[i])) {
-      return undefined;
-    }
-    if (triggers.includes(text[i])) {
-      return i === 0 || isSpace(text[i - 1])
-        ? {
-            trigger: text[i],
-            typed: text.slice(i + 1, offset),
-            rangeStart: i,
-            rangeEnd: offset,
-          }
-        : undefined;
-    }
-  }
-  return undefined;
-}
-
 /** How well `name` matches `typed`: by prefix, then substring, then in
  *  order with gaps; -1 if not at all. */
-export function matchRank(name: string, text: string): number {
+export const matchRank = (name: string, text: string): number => {
   const lower = name.toLowerCase();
   const typed = text.toLowerCase();
   if (lower.startsWith(typed)) {
@@ -76,24 +70,18 @@ export function matchRank(name: string, text: string): number {
     return 1;
   }
   let at = 0;
-  for (const ch of typed) {
-    at = lower.indexOf(ch, at) + 1;
-    if (!at) {
-      return -1;
-    }
-  }
-  return 2;
-}
+  return [...typed].every(ch => (at = lower.indexOf(ch, at) + 1) > 0) ? 2 : -1;
+};
 
 /** The agent's commands as the `/word` at `token` can complete: any command
  *  as the input's first word, only skills after it. `skillText` is what
  *  mentions a skill, if `command` is one (see `AgentKind.skillText`). */
-export function commandItems(
+export const commandItems = (
   commands: AvailableCommand[],
   token: Token & { first: boolean },
   skillText?: (command: AvailableCommand) => string | undefined,
-): CompletionItem[] {
-  return commands
+): CompletionItem[] =>
+  commands
     .flatMap(command => {
       const skill = skillText?.(command);
       const text = token.first ? (skill ?? `/${command.name}`) : skill;
@@ -118,14 +106,13 @@ export function commandItems(
         },
       },
     }));
-}
 
 /** Best matches first: basename prefix, then basename, then path. */
-export function fileItems(
+export const fileItems = (
   root: string,
   files: string[],
   token: Token & { trigger: string },
-): CompletionItem[] {
+): CompletionItem[] => {
   const typed = token.typed.toLowerCase();
   const rank = (file: string): number => {
     const lower = file.toLowerCase();
@@ -154,13 +141,13 @@ export function fileItems(
         displayKind: "document",
       },
     }));
-}
+};
 
 const fileLists = new Map<string, { at: number; files: Promise<string[]> }>();
 
 /** The folder's files (tracked plus untracked, minus ignored), cached
  *  briefly since the client asks on every keystroke. */
-export function listFiles(root: string): Promise<string[]> {
+export const listFiles = (root: string): Promise<string[]> => {
   const cached = fileLists.get(root);
   if (cached && Date.now() - cached.at < FILE_LIST_TTL_MS) {
     return cached.files;
@@ -177,4 +164,4 @@ export function listFiles(root: string): Promise<string[]> {
   );
   fileLists.set(root, { at: Date.now(), files });
   return files;
-}
+};

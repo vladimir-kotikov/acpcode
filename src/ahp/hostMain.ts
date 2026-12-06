@@ -78,18 +78,14 @@ loadAgents();
 /** Every live window's workspace folders (see `windowFolders`); prunes dead
  *  windows. */
 const folders = (): string[] => {
-  const windows: WindowInfo[] = [];
-  for (const name of fs.readdirSync(files.windows)) {
+  const windows = fs.readdirSync(files.windows).flatMap(name => {
     const file = path.join(files.windows, name);
     if (!isAlive(Number.parseInt(name, 10))) {
       fs.rmSync(file, { force: true });
-      continue;
+      return [];
     }
-    const info = readJson<WindowInfo>(file);
-    if (info) {
-      windows.push(info);
-    }
-  }
+    return readJson<WindowInfo>(file) ?? [];
+  });
   return windowFolders(windows);
 };
 

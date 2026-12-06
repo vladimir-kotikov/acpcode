@@ -7,6 +7,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { sequentially } from "../shared/sequentially.ts";
 
 const run = promisify(execFile);
 
@@ -21,10 +22,10 @@ const isMissing = (err: unknown): boolean =>
   ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
 
 /** The short ids of the jobs running `sessionId`. */
-async function findJobs(
+const findJobs = async (
   configDir: string,
   sessionId: string,
-): Promise<string[]> {
+): Promise<string[]> => {
   const jobs = path.join(configDir, "jobs");
   let ids: string[];
   try {
@@ -35,30 +36,34 @@ async function findJobs(
     }
     throw err;
   }
-  const found: string[] = [];
-  for (const id of ids.filter(id => JOB_ID.test(id))) {
-    let state: { sessionId?: string };
-    try {
-      state = JSON.parse(
-        await fs.readFile(path.join(jobs, id, "state.json"), "utf8"),
-      ) as typeof state;
-    } catch (err) {
-      // Not a job (`pins.json`), or one being written.
-      if (isMissing(err) || err instanceof SyntaxError) {
-        continue;
-      }
-      throw err;
-    }
-    if (state.sessionId === sessionId) {
-      found.push(id);
-    }
-  }
-  return found;
-}
+  const found = await Promise.all(
+    ids
+      .filter(id => JOB_ID.test(id))
+      .map(id =>
+        fs
+          .readFile(path.join(jobs, id, "state.json"), "utf8")
+          .then(text => JSON.parse(text) as { sessionId?: string })
+          .then(
+            state => (state.sessionId === sessionId ? id : undefined),
+            (err: unknown) => {
+              // Not a job (`pins.json`), or one being written.
+              if (isMissing(err) || err instanceof SyntaxError) {
+                return undefined;
+              }
+              throw err;
+            },
+          ),
+      ),
+  );
+  return found.filter(id => id !== undefined);
+};
 
 /** Runs the CLI, answering what it printed; a failure carries that too
  *  (execFile's message has only stderr). */
-async function claude(env: NodeJS.ProcessEnv, args: string[]): Promise<string> {
+const claude = async (
+  env: NodeJS.ProcessEnv,
+  args: string[],
+): Promise<string> => {
   try {
     const { stdout, stderr } = await run(
       env.CLAUDE_CODE_EXECUTABLE ?? "claude",
@@ -72,30 +77,30 @@ async function claude(env: NodeJS.ProcessEnv, args: string[]): Promise<string> {
       cause: err,
     });
   }
-}
+};
 
 /** What ctrl+x in `claude agents` does: stops the session's jobs and deletes
  *  them, with their worktrees when that's safe. The transcript is left
  *  alone. `env` is the agent's (`agentProcessEnv`): its config dir and CLI.
  *  Answers what `rm` printed. */
-export async function removeClaudeJob(
+export const removeClaudeJob = async (
   env: NodeJS.ProcessEnv,
   sessionId: string,
-): Promise<string> {
+): Promise<string> => {
   const configDir = env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
-  const printed: string[] = [];
-  for (const id of await findJobs(configDir, sessionId)) {
-    await claude(env, ["stop", id]).catch((err: Error) => {
-      // An exited job has nothing to stop: only a CLI that ran and said no
-      // is fine.
-      if (typeof (err.cause as { code?: unknown }).code !== "number") {
-        throw err;
-      }
-    });
-    printed.push(await claude(env, ["rm", id]));
-  }
+  const printed = await sequentially(await findJobs(configDir, sessionId), id =>
+    claude(env, ["stop", id])
+      .catch((err: Error) => {
+        // An exited job has nothing to stop: only a CLI that ran and said
+        // no is fine.
+        if (typeof (err.cause as { code?: unknown }).code !== "number") {
+          throw err;
+        }
+      })
+      .then(() => claude(env, ["rm", id])),
+  );
   return printed.filter(Boolean).join("\n");
-}
+};
 
 const isAlive = (pid: unknown): boolean => {
   if (typeof pid !== "number") {
@@ -114,10 +119,10 @@ const isAlive = (pid: unknown): boolean => {
  *  `<config dir>/sessions/<pid>.json`. `env` is the agent's.
  *  ponytail: a pid reused by an unrelated process reads as the owner; the
  *  entry's `procStart` would tell them apart. */
-export async function sessionOwner(
+export const sessionOwner = async (
   env: NodeJS.ProcessEnv,
   sessionId: string,
-): Promise<string | undefined> {
+): Promise<string | undefined> => {
   const configDir = env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
   const registry = path.join(configDir, "sessions");
   let files: string[];
@@ -129,22 +134,27 @@ export async function sessionOwner(
     }
     throw err;
   }
-  for (const file of files.filter(f => f.endsWith(".json"))) {
-    let entry: Record<string, unknown>;
-    try {
-      entry = JSON.parse(await fs.readFile(path.join(registry, file), "utf8"));
-    } catch {
-      continue; // gone, or being rewritten
-    }
-    if (
-      entry.sessionId === sessionId &&
+  const entries = await Promise.all(
+    files
+      .filter(f => f.endsWith(".json"))
+      .map(
+        file =>
+          fs
+            .readFile(path.join(registry, file), "utf8")
+            .then(text => JSON.parse(text) as Record<string, unknown>)
+            .catch(() => undefined), // gone, or being rewritten
+      ),
+  );
+  const entry = entries.find(
+    entry =>
+      entry?.sessionId === sessionId &&
       entry.entrypoint === "cli" &&
-      isAlive(entry.pid)
-    ) {
-      return entry.kind === "bg"
-        ? `background job ${sessionId.slice(0, 8)}`
-        : "a terminal";
-    }
+      isAlive(entry.pid),
+  );
+  if (!entry) {
+    return undefined;
   }
-  return undefined;
-}
+  return entry.kind === "bg"
+    ? `background job ${sessionId.slice(0, 8)}`
+    : "a terminal";
+};

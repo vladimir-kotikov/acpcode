@@ -1,3 +1,5 @@
+import functional from "eslint-plugin-functional";
+import preferArrowFunctions from "eslint-plugin-prefer-arrow-functions";
 import typescriptEslint from "typescript-eslint";
 
 export default [
@@ -7,12 +9,17 @@ export default [
   {
     plugins: {
       "@typescript-eslint": typescriptEslint.plugin,
+      "prefer-arrow-functions": preferArrowFunctions,
+      functional,
     },
 
     languageOptions: {
       parser: typescriptEslint.parser,
       ecmaVersion: 2022,
       sourceType: "module",
+      parserOptions: {
+        projectService: true,
+      },
     },
 
     rules: {
@@ -23,7 +30,32 @@ export default [
           format: ["camelCase", "PascalCase"],
         },
       ],
-
+      "prefer-arrow-functions/prefer-arrow-functions": [
+        "warn",
+        {
+          allowedNames: [],
+          allowNamedFunctions: false,
+          allowObjectProperties: false,
+          classPropertiesAllowed: true,
+          disallowPrototype: false,
+          returnStyle: "implicit",
+          singleReturnOnly: false,
+        },
+      ],
+      "functional/no-loop-statements": "warn",
+      "functional/prefer-property-signatures": "warn",
+      "functional/prefer-tacit": "warn",
+      // A reassignable callback gets captured by value by whatever it's passed
+      // to (and prefer-tacit's fix makes that worse); close over the target.
+      "no-restricted-syntax": [
+        "warn",
+        {
+          selector:
+            "VariableDeclaration[kind='let'] > :matches(VariableDeclarator[definite=true], VariableDeclarator > :matches(ArrowFunctionExpression, FunctionExpression).init)",
+          message:
+            "Late-bound callback: close over what it calls instead of reassigning it.",
+        },
+      ],
       curly: "warn",
       eqeqeq: "warn",
       "no-throw-literal": "warn",

@@ -20,7 +20,7 @@ import type { AgentKind, ModelCall, ModelCallEvent } from "./kinds.ts";
 // too.
 const COMPACT_SUMMARY =
   /^\s*This session is being continued from a previous conversation[^\n]*\n[\s\S]*?^Summary:/m;
-function compactSummaryAsToolCall(update: SessionUpdate): SessionUpdate {
+const compactSummaryAsToolCall = (update: SessionUpdate): SessionUpdate => {
   if (
     update.sessionUpdate !== "user_message_chunk" ||
     update.content.type !== "text" ||
@@ -41,7 +41,7 @@ function compactSummaryAsToolCall(update: SessionUpdate): SessionUpdate {
     },
     { toolName: "compact" },
   );
-}
+};
 
 /** A command's output, sent without a terminal, comes fenced as Markdown. */
 const CONSOLE_FENCE = /^```console\n([\s\S]*)\n```$/;
@@ -60,7 +60,7 @@ const toolNames = new Map<string, string>();
  *  line: what it's for is the input's `description`, or `command_description`
  *  (CLI 2.1.295 takes either; the first wins). A subagent's calls and text
  *  come in its own session (see `foldSubagent`). */
-function sharedToolCall(update: SessionUpdate): SessionUpdate {
+const sharedToolCall = (update: SessionUpdate): SessionUpdate => {
   const { toolName: name } =
     (update._meta?.claudeCode as { toolName?: unknown } | undefined) ?? {};
   if (
@@ -108,7 +108,7 @@ function sharedToolCall(update: SessionUpdate): SessionUpdate {
   );
   const shared = content ? { ...update, content } : update;
   return Object.keys(meta).length ? withToolMeta(shared, meta) : shared;
-}
+};
 
 type ApiUsage = {
   input_tokens?: number | null;
@@ -136,7 +136,7 @@ type SdkStreamMessage = {
 // ponytail: every streamed token comes as its own raw notification, the
 // bridge's filter can't pick event types; a `message_delta`-only filter
 // would cut that traffic.
-function modelCallTracker() {
+const modelCallTracker = () => {
   const started = new Map<
     string,
     Omit<ModelCall, "outputTokens" | "durationMs"> & { startedAt: number }
@@ -187,7 +187,8 @@ function modelCallTracker() {
       call: { ...rest, outputTokens, durationMs: Date.now() - startedAt },
     };
   };
-}
+};
+
 /** Claude Code's own commands in claude-agent-acp's list (0.68.0); the rest
  *  are skills, bundled ones included. */
 // ponytail: hand-kept, a new built-in shows mid-prompt until added here.
