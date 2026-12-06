@@ -1,6 +1,6 @@
 # acpcode
 
-Yet another ACP-based agentic chat for VS Code. Talks to ACP agents (Claude, Codex) and shows sessions in a sidebar tree + webview.
+Yet another ACP-based agentic chat for VS Code. Serves ACP agents (Claude, Codex) to VS Code's native Chat through a local Agent Host Protocol server: enable `acpcode.agentHost.enabled`, then run **ACP Code: Connect VS Code Chat to ACP Agents**.
 
 ## Requirements
 
@@ -9,10 +9,9 @@ Yet another ACP-based agentic chat for VS Code. Talks to ACP agents (Claude, Cod
 
 ## Extension Settings
 
-- `acpcode.agents`: configured agents shown in the Sessions view.
+- `acpcode.agents`: configured agents served to Chat.
 - `acpcode.bridgeVersions`: npm version (or range) of an agent's ACP bridge to install instead of the latest, e.g. `{ "claude": "0.93.0" }`.
-- `acpcode.sessionScope`: `all` or `workspace` — which sessions to list per agent.
-- `acpcode.groupSessionsByCwd`: group sessions by working directory.
+- `acpcode.agentHost.*`: enable the host, its port, workspace filtering, and how long idle sessions stay loaded.
 
 ## Release Notes
 

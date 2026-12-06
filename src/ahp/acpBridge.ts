@@ -6,6 +6,7 @@ import {
   type SessionConfigOption,
   type SessionInfo,
   type SessionUpdate,
+  type StopReason,
   type ToolCallContent,
   type ToolCallUpdate,
   type ToolKind,
@@ -58,6 +59,7 @@ import {
   heldBy,
   isInvalidCursor,
   type AgentClient,
+  type Attachment,
   type ElicitationRequestEvent,
   type SessionListChanges,
 } from "../acp/agentClient.ts";
@@ -67,7 +69,6 @@ import { KINDS, type ModelCall } from "../acp/agents/kinds.ts";
 import { agentProcessEnv } from "../acp/bridges.ts";
 import { toolMetaOf } from "../acp/toolMeta.ts";
 import type { Disposable, Output } from "../shared/events.ts";
-import { stopNotice, type Attachment } from "../shared/sessionViewProtocol.ts";
 import {
   TRIGGER_CHARACTERS,
   commandItems,
@@ -541,6 +542,21 @@ const AGENT_TURN_TEXT = "The agent continued on its own.";
 /** The message of the turn that waits out a prompt's background subagents. */
 const SUBAGENTS_TURN_TEXT = "Waiting for background subagents.";
 
+/** What to tell the user when a turn stopped short; a normal end or a
+ *  cancel needs no word. */
+function stopNotice(stopReason: StopReason): string | undefined {
+  switch (stopReason) {
+    case "refusal":
+      return "Stopped: the agent refused to continue.";
+    case "max_tokens":
+      return "Stopped: the response reached the token limit.";
+    case "max_turn_requests":
+      return "Stopped: the turn reached its request limit.";
+    default:
+      return undefined;
+  }
+}
+
 /** VS Code-side attachments → the shape `AgentClient.prompt()` already
  *  knows how to turn into ACP content blocks. */
 function toAttachments(message: Message): Attachment[] {
@@ -563,7 +579,6 @@ function toAttachments(message: Message): Attachment[] {
       }
       return [
         {
-          id: randomUUID(),
           name: attachment.label,
           uri: attachment.uri,
           mimeType: attachment.contentType,
@@ -577,7 +592,6 @@ function toAttachments(message: Message): Attachment[] {
     ) {
       return [
         {
-          id: randomUUID(),
           name: attachment.label,
           mimeType: "text/plain",
           data: Buffer.from(attachment.modelRepresentation).toString("base64"),
@@ -587,7 +601,6 @@ function toAttachments(message: Message): Attachment[] {
     if (attachment.type === MessageAttachmentKind.EmbeddedResource) {
       return [
         {
-          id: randomUUID(),
           name: attachment.label,
           data: attachment.data,
           mimeType: attachment.contentType,
@@ -630,8 +643,7 @@ export interface AgentHostEnvironment {
 }
 
 /** Exposes the configured ACP agents through an `AhpServer`, so VS Code's
- *  native Chat can drive them. Shares `AgentConnectionPool` with the webview
- *  frontend: one bridge subprocess per agent either way. Call
+ *  native Chat can drive them. Call
  *  `agentsChanged()` when `env.agents()` would return something new, and
  *  `bridgesChanged()` after a bridge install. */
 export class AcpAgentHost implements Disposable {
@@ -2087,9 +2099,6 @@ export class AcpAgentHost implements Disposable {
       binding.replaying = true;
       let held: string | undefined;
       try {
-        // ponytail: loading a session the webview frontend also has open on
-        // this connection replays its history into that view a second time
-        // (see SessionViewSession.attachSession's `seed`).
         // claude-agent-acp never answers when the Claude process it resumes
         // fails to start, e.g. while the session runs in a terminal.
         // ponytail: its replay may still trickle in after the timeout; with
@@ -3542,8 +3551,7 @@ export class AcpAgentHost implements Disposable {
       return; // the tail of a cancelled prompt
     }
     // With no turn running, a subagent's work still goes to its chat, and
-    // the agent's own is a turn it started. (The webview frontend runs its
-    // turns on a connection of its own.)
+    // the agent's own is a turn it started.
     const call = update as {
       toolCallId?: string;
       _meta?: ToolCallUpdate["_meta"];

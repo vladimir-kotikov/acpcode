@@ -2,9 +2,9 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import {
   AgentClient,
+  type Attachment,
   type ElicitationRequestEvent,
   heldBy,
   isInvalidCursor,
@@ -36,13 +36,11 @@ function clientForSteering(response: SteeringResponse) {
       return response;
     },
   };
-  const updates: unknown[] = [];
-  client.onSessionUpdate(update => updates.push(update));
-  return { client, requests, updates };
+  return { client, requests };
 }
 
-test("steering opts into a host-owned prompt fallback and echoes injected text", async () => {
-  const { client, requests, updates } = clientForSteering({
+test("steering opts into a host-owned prompt fallback", async () => {
+  const { client, requests } = clientForSteering({
     outcome: "injected",
   });
 
@@ -59,11 +57,10 @@ test("steering opts into a host-owned prompt fallback and echoes injected text",
       },
     },
   ]);
-  assert.equal(updates.length, 1);
 });
 
 test("idle steering leaves the message for the caller's normal prompt", async () => {
-  const { client, updates } = clientForSteering({
+  const { client } = clientForSteering({
     outcome: "promptRequired",
     reason: "noRunningTurn",
   });
@@ -74,16 +71,6 @@ test("idle steering leaves the message for the caller's normal prompt", async ()
     outcome: "promptRequired",
     reason: "noRunningTurn",
   });
-  assert.deepEqual(updates, []);
-});
-
-test("failed steering does not echo a message the agent did not accept", async () => {
-  const { client, updates } = clientForSteering({ outcome: "failed" });
-
-  const response = await client.steer("s1", "this was not applied");
-
-  assert.deepEqual(response, { outcome: "failed" });
-  assert.deepEqual(updates, []);
 });
 
 test("each subagent's session folds into its root's, its launch the call that runs it", async t => {
@@ -246,7 +233,6 @@ test("each subagent's session folds into its root's, its launch the call that ru
   assert.deepEqual(offered, ["true"]);
   // The subagents' tasks and settings aren't their roots'.
   assert.deepEqual(seen, [
-    { sessionId: "s1", kind: "user_message_chunk", text: "hi" },
     { sessionId: "s1", kind: "tool_call", id: "c1", task: "Look for X" },
     {
       sessionId: "s1",
@@ -348,7 +334,7 @@ test("a subagent Claude resumes in a session of a new generation is still the ca
   );
   await client.prompt("s1", "hi");
 
-  assert.deepEqual(seen.slice(1), [
+  assert.deepEqual(seen, [
     { sessionId: "s1", kind: "tool_call", id: "c1", task: "Look for X" },
     { sessionId: "s1", kind: "tool_call_update", id: "c1" },
     { sessionId: "s1", kind: "tool_call", id: "c1", task: "It finished" },
@@ -417,23 +403,17 @@ test("cancelling a prompt answers its session's pending permission request as ca
       answers.push(update.content.text);
     }
   });
-  const resolved: string[] = [];
-  client.onPermissionResolved(({ requestId }) => resolved.push(requestId));
   const asked = new Promise<{ requestId: string; toolCall: ToolCallUpdate }>(
     resolve => client.onPermissionRequest(resolve),
   );
 
   const turn = client.prompt("s1", "hi");
-  const { requestId, toolCall } = await asked;
-  client.cancelPrompt("s2");
-  const resolvedByOtherSession = [...resolved];
+  const { toolCall } = await asked;
   client.cancelPrompt("s1");
 
   // The agent's kind puts the call in shared terms, as it does its updates.
   assert.equal(toolMetaOf(toolCall).intention, "Run the tests");
   assert.equal("sessionUpdate" in toolCall, false);
-  assert.deepEqual(resolvedByOtherSession, []);
-  assert.deepEqual(resolved, [requestId]);
   assert.equal((await turn).stopReason, "cancelled");
   assert.deepEqual(answers, [JSON.stringify({ outcome: "cancelled" })]);
 });
@@ -798,7 +778,6 @@ async function promptedWith(
 
 const base64 = (text: string) => Buffer.from(text).toString("base64");
 const notes: Attachment = {
-  id: "a1",
   name: "notes.md",
   mimeType: "text/markdown",
   data: base64("# Notes"),
@@ -821,7 +800,7 @@ test("inline text attachments reach the agent embedded, or as text", async t => 
 });
 
 test("a file attachment's line span rides on its link as a fragment", async t => {
-  const file = { id: "a3", name: "a.ts", uri: "file:///w/a.ts" };
+  const file = { name: "a.ts", uri: "file:///w/a.ts" };
 
   assert.deepEqual(
     await promptedWith(t, {}, [
@@ -839,7 +818,6 @@ test("a file attachment's line span rides on its link as a fragment", async t =>
 
 test("an inline image an agent can't take fails the prompt instead of vanishing", async t => {
   const image = {
-    id: "a2",
     name: "shot.png",
     mimeType: "image/png",
     data: base64("png"),
@@ -1027,7 +1005,6 @@ test("a replayed compaction summary shows as the Compact conversation tool call"
   await client.prompt("s1", summary);
 
   assert.deepEqual(got, [
-    "user_message_chunk", // our prompt's own echo is never touched
     "user_message_chunk", // a prompt without the summary's framing
     [
       "Compact conversation",

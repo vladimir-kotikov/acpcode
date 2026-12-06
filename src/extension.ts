@@ -4,8 +4,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vscode from "vscode";
-import { AgentConnectionPool } from "./acp/agentPool.ts";
-import type { AgentConfig } from "./acp/agents/config.ts";
 import { setBridgesDir } from "./acp/bridges.ts";
 import {
   checkBridgeUpdates,
@@ -24,32 +22,13 @@ import {
   type HostInfo,
   type WindowInfo,
 } from "./ahp/hostFiles.ts";
-import {
-  SessionViewProvider,
-  type SessionTarget,
-} from "./sessionViewProvider.ts";
-import { getAgents, toggleGroupSessionsByCwd } from "./settings.ts";
-import { SessionsTreeProvider } from "./treeProvider.ts";
+import { getAgents } from "./settings.ts";
 
 export function activate(context: vscode.ExtensionContext) {
   setBridgesDir(bridgesDir(context));
-  const agentPool = new AgentConnectionPool(name =>
-    vscode.window.createOutputChannel(name),
-  );
-  const sessionViewProvider = new SessionViewProvider(
-    context.extensionUri,
-    agentPool,
-  );
-  const treeProvider = new SessionsTreeProvider(agentPool, sessionViewProvider);
-  // The tree's session lists fetched while a bridge was missing show an error
-  // until refreshed. (The agent host notices installs itself.)
-  const installAndRefresh = (update: boolean, only?: AgentConfig["kind"][]) =>
-    installBridges(update, only).then(
-      changed => changed && treeProvider.refresh(),
-    );
   const checkUpdates = () =>
     checkBridgeUpdates(context.globalState, kinds =>
-      installAndRefresh(true, kinds),
+      installBridges(true, kinds),
     );
   const updateTimer = setInterval(
     () => void checkUpdates(),
@@ -58,72 +37,10 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     { dispose: () => clearInterval(updateTimer) },
-    agentPool,
-    treeProvider,
-    sessionViewProvider,
-    vscode.window.registerTreeDataProvider("acpcode.sessions", treeProvider),
-    vscode.window.registerWebviewViewProvider(
-      "acpcode.sessionView",
-      sessionViewProvider,
-      { webviewOptions: { retainContextWhenHidden: true } },
-    ),
-    vscode.window.registerWebviewPanelSerializer(
-      "acpcode.sessionViewEditor",
-      sessionViewProvider,
-    ),
     vscode.commands.registerCommand("acpcode.addAgent", addAgentCommand),
     vscode.commands.registerCommand(
       "acpcode.editAgentsConfig",
       editAgentsConfigCommand,
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.refreshSessions",
-      treeProvider.refresh,
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.toggleGroupSessionsByCwd",
-      toggleGroupSessionsByCwd,
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.openSession",
-      (target: SessionTarget) => sessionViewProvider.openSession(target),
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.openSessionInEditor",
-      sessionViewProvider.openInEditor,
-    ),
-    // Invoked from a session tree item's context menu / inline button, which
-    // VS Code calls with the raw tree node (not a vscode.TreeItem) as the arg.
-    vscode.commands.registerCommand(
-      "acpcode.openTreeSessionInEditor",
-      (node: {
-        agent: { name: string };
-        session: { sessionId: string; cwd: string; title?: string | null };
-      }) =>
-        sessionViewProvider.openInEditor({
-          agentName: node.agent.name,
-          sessionId: node.session.sessionId,
-          cwd: node.session.cwd,
-          title: node.session.title,
-        }),
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.deleteSession",
-      treeProvider.deleteSession,
-    ),
-    vscode.commands.registerCommand(
-      "acpcode.newSession",
-      treeProvider.newSession,
-    ),
-    // Explorer/tab context-menu command — VS Code calls a resource-scoped
-    // command with (clickedResource, allSelectedResources), the latter only
-    // populated on a multi-select.
-    vscode.commands.registerCommand(
-      "acpcode.attachFileToChat",
-      (clicked?: vscode.Uri, selected?: vscode.Uri[]) => {
-        const targets = selected?.length ? selected : clicked ? [clicked] : [];
-        void sessionViewProvider.attachFilesToChat(targets);
-      },
     ),
     vscode.commands.registerCommand("acpcode.connectChatToAgentHost", () =>
       connectChatToAgentHost(context),
@@ -134,14 +51,14 @@ export function activate(context: vscode.ExtensionContext) {
       ),
     ),
     vscode.commands.registerCommand("acpcode.updateBridges", () =>
-      installAndRefresh(true),
+      installBridges(true),
     ),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (
         event.affectsConfiguration("acpcode.agents") ||
         event.affectsConfiguration("acpcode.bridgeVersions")
       ) {
-        void installAndRefresh(false);
+        void installBridges(false);
       }
     }),
     vscode.commands.registerCommand("acpcode.showAgentHostLog", () =>
@@ -152,7 +69,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   // After the startup install, so a missing bridge isn't offered as an update.
-  void installAndRefresh(false).then(checkUpdates);
+  void installBridges(false).then(checkUpdates);
   startAgentHost(context);
 }
 
@@ -212,7 +129,6 @@ function agentHostBuild(context: vscode.ExtensionContext): string {
 }
 
 /** When the code the host runs was last edited. */
-// ponytail: `webview/diffText.ts`, which the host also imports, isn't watched.
 function newestSourceEdit(extensionPath: string): number {
   return Math.max(
     0,
@@ -459,5 +375,3 @@ async function connectChatToAgentHost(
     }
   }
 }
-
-export function deactivate() {}

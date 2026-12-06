@@ -1967,7 +1967,6 @@ test("a simple attachment reaches the agent as its model representation", async 
   const [prompt] = t.calls.filter(c => c.method === "prompt");
   assert.deepEqual(prompt.args[2], [
     {
-      id: (prompt.args[2] as { id: string }[])[0].id,
       name: "Problems",
       mimeType: "text/plain",
       data: Buffer.from("2 errors").toString("base64"),

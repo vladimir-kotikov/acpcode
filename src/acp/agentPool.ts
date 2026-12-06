@@ -3,13 +3,12 @@ import { AgentClient } from "./agentClient.ts";
 import type { AgentConfig } from "./agents/config.ts";
 
 /** Connect-on-demand, cache-by-name registry of live agent connections,
- *  shared by anything that needs to talk to a configured agent (the sessions
- *  tree, the session viewer). Keeps exactly one subprocess per agent name
- *  regardless of how many consumers are looking at it. */
+ *  shared by every session of the AHP host. Keeps exactly one subprocess
+ *  per agent name. */
 export class AgentConnectionPool implements Disposable {
   private readonly clients = new Map<string, AgentClient>();
   // Tracks connects still in flight so concurrent callers for the same agent
-  // (tree refresh, newSession, attachSession all call connect()) share the
+  // (several chats opening at once) share the
   // one attempt instead of racing to create duplicates — `clients` only gets
   // its entry once `client.connect()` resolves, so without this, every
   // caller that arrives before that finishes sees no cached client and
@@ -60,25 +59,10 @@ export class AgentConnectionPool implements Disposable {
     return this.clients.get(agentName);
   }
 
-  /** Drops one broken/stale connection so the next `connect()` for that
-   *  agent reconnects fresh, without disturbing other agents' connections. */
-  disconnect(agentName: string): void {
-    const client = this.clients.get(agentName);
-    if (client) {
-      client.dispose();
-      this.clients.delete(agentName);
-    }
-  }
-
-  /** Drops every cached connection so the next `connect()` reconnects fresh. */
-  disposeAll(): void {
+  dispose(): void {
     for (const client of this.clients.values()) {
       client.dispose();
     }
     this.clients.clear();
-  }
-
-  dispose(): void {
-    this.disposeAll();
   }
 }

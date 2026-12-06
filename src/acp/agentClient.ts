@@ -30,12 +30,10 @@ import {
   type Usage,
 } from "@agentclientprotocol/sdk/unstable";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Emitter, type Disposable, type Output } from "../shared/events.ts";
-import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import type { AgentConfig } from "./agents/config.ts";
 import { KINDS, type AgentKind, type ModelCallEvent } from "./agents/kinds.ts";
 import { agentProcessEnv, bridgeEntryPoint } from "./bridges.ts";
@@ -301,6 +299,18 @@ export interface SignInMethod {
   description?: string;
 }
 
+/** One file or image sent with a prompt: `uri` when it has a path the agent
+ *  can read itself, else `data` (base64). `line`/`endLine` (1-based,
+ *  `endLine` only past `line`) narrow it to an editor selection. */
+export interface Attachment {
+  name: string;
+  mimeType?: string;
+  uri?: string;
+  data?: string;
+  line?: number;
+  endLine?: number;
+}
+
 export type SteeringResponse =
   | { outcome: "injected" }
   | { outcome: "startedNewTurn" }
@@ -414,8 +424,8 @@ const isTextual = (mimeType: string | undefined): boolean =>
   !mimeType || /^text\/|[+/](json|xml|yaml|javascript)$/.test(mimeType);
 
 /** One live ACP connection to an agent's bridge subprocess. Owns the child
- *  process and the session lifecycle; consumers (tree view, session viewer,
- *  chat webview) subscribe to its events rather than the client knowing
+ *  process and the session lifecycle; consumers (the AHP host) subscribe
+ *  to its events rather than the client knowing
  *  about any particular UI's message shape. */
 export class AgentClient implements Disposable {
   /** See `normalizeToolCallOutput`.
@@ -478,9 +488,6 @@ export class AgentClient implements Disposable {
   private readonly sessionUpdateEmitter = new Emitter<SessionUpdateEvent>();
   private readonly permissionRequestEmitter =
     new Emitter<PermissionRequestEvent>();
-  private readonly permissionResolvedEmitter = new Emitter<{
-    requestId: string;
-  }>();
   private readonly elicitationRequestEmitter =
     new Emitter<ElicitationRequestEvent>();
 
@@ -491,7 +498,6 @@ export class AgentClient implements Disposable {
   /** Pushed rows of the lists subscribed with `subscribeSessionList`. */
   readonly onSessionListChanges = this.sessionListChangesEmitter.event;
   readonly onPermissionRequest = this.permissionRequestEmitter.event;
-  readonly onPermissionResolved = this.permissionResolvedEmitter.event;
   /** Only with `elicitation` on; see the constructor. */
   readonly onElicitationRequest = this.elicitationRequestEmitter.event;
   private readonly modelCallEmitter = new Emitter<ModelCallEvent>();
@@ -582,7 +588,6 @@ export class AgentClient implements Disposable {
           ctx.signal.addEventListener("abort", () => {
             if (this.pendingPermissions.delete(requestId)) {
               resolve({ outcome: { outcome: "cancelled" } });
-              this.permissionResolvedEmitter.fire({ requestId });
             }
           });
           this.permissionRequestEmitter.fire({
@@ -1135,11 +1140,7 @@ export class AgentClient implements Disposable {
    *  non-image) becomes a baseline `resource_link` — the agent reads it off
    *  disk itself, no bytes cross the wire. Only a pathless image (pasted
    *  clipboard bytes with nowhere else to point) needs inlining as a base64
-   *  `image` block, and only when `canSendImages()` — the composer already
-   *  checks that before ever creating such an attachment (see
-   *  `SessionViewMeta.canAttachImages`), so `undefined` here should be
-   *  unreachable in practice; still handled instead of throwing, since a
-   *  dropped attachment is a much smaller surprise than a failed send. */
+   *  `image` block, and only when `canSendImages()`. */
   private attachmentToBlock(
     attachment: Attachment,
   ): Promise<ContentBlock | undefined> {
@@ -1235,7 +1236,6 @@ export class AgentClient implements Disposable {
     usage?: Usage;
   }> {
     const blocks = await this.buildContentBlocks(text, attachments);
-    this.echoUserMessage(sessionId, blocks);
     const response = await this.requireAgent().request(
       methods.agent.session.prompt,
       { sessionId, prompt: blocks },
@@ -1254,67 +1254,18 @@ export class AgentClient implements Disposable {
    *  it interrupts" behavior) — `_session/steering` is the purpose-built
    *  method that instead marks the message so the SDK folds it into the
    *  active turn. Only call this when `canSteer()` is true and the caller
-   *  already knows (client-side) that a turn is genuinely in flight.
-   *
-   *  Echoes only after the request succeeds — unlike `prompt()`'s
-   *  optimistic-before-the-call echo — because the webview shows a steer as a
-   *  dimmed provisional bubble until acknowledged (see
-   *  SessionViewSession.sendPrompt's steering branch and the reducer's
-   *  `pendingSteerText`), which becomes the real transcript entry only once
-   *  this echo fires. Echoing before the request, like `prompt()` does, would
-   *  leave a permanent bubble behind even if the injection itself failed. */
+   *  already knows (client-side) that a turn is genuinely in flight. */
   async steer(
     sessionId: SessionId,
     text: string,
     attachments: Attachment[] = [],
   ): Promise<SteeringResponse> {
     const blocks = await this.buildContentBlocks(text, attachments);
-    const response = await this.requireAgent().request<SteeringResponse>(
-      "_session/steering",
-      {
-        sessionId,
-        prompt: blocks,
-        _meta: { steering: { idleBehavior: "promptRequired" } },
-      },
-    );
-    if (
-      response.outcome === "injected" ||
-      response.outcome === "startedNewTurn"
-    ) {
-      this.echoUserMessage(sessionId, blocks);
-    }
-    return response;
-  }
-
-  /** ACP doesn't echo a prompt you send back as a `user_message_chunk` (that
-   *  update kind is only otherwise seen during history replay) — so without
-   *  this, only whichever `SessionViewSession` sent the message would ever
-   *  know a turn boundary happened there; every other view sharing this
-   *  connection (e.g. the sidebar, when the message was sent from an editor
-   *  tab) would never see it, merging two turns into one and folding away
-   *  content that should stay pinned as "the last item of the completed
-   *  turn." Firing it through the same `onSessionUpdate` every view already
-   *  subscribes to fixes that for all of them in one place, instead of each
-   *  view needing its own client-side optimistic echo.
-   *
-   *  Fires one event per block (matching how the bridge itself replays a
-   *  multi-block message — see integration_points.md's note on
-   *  `toAcpNotifications`) rather than one event carrying the whole array,
-   *  since `user_message_chunk`'s `content` field is a single `ContentBlock`,
-   *  not an array — the webview's reducer merges consecutive chunks sharing
-   *  the same `messageId` back into one block (state.ts's
-   *  `appendUserChunk`/`sameMessage`), so every block fired here shares one
-   *  freshly generated id, never reused across calls (see `appendUserChunk`'s
-   *  doc comment for why reusing the previous call's id would be wrong —
-   *  it's what used to glue "/clear" onto the next message typed after it). */
-  private echoUserMessage(sessionId: SessionId, blocks: ContentBlock[]): void {
-    const messageId = randomUUID();
-    for (const content of blocks) {
-      this.sessionUpdateEmitter.fire({
-        sessionId,
-        update: { sessionUpdate: "user_message_chunk", content, messageId },
-      });
-    }
+    return this.requireAgent().request<SteeringResponse>("_session/steering", {
+      sessionId,
+      prompt: blocks,
+      _meta: { steering: { idleBehavior: "promptRequired" } },
+    });
   }
 
   /** A permission request's tool call in shared terms, as its updates are.
@@ -1378,12 +1329,6 @@ export class AgentClient implements Disposable {
         ? { outcome: "selected", optionId }
         : { outcome: "cancelled" },
     });
-    // Every SessionViewSession sharing this connection stays subscribed to
-    // this event, not just whichever view the click happened in — without
-    // firing it here, a sibling view (e.g. the sidebar, when the click was in
-    // an editor tab) never learns the request settled and keeps showing its
-    // buttons as active.
-    this.permissionResolvedEmitter.fire({ requestId });
   }
 
   resolveElicitation(
@@ -1413,6 +1358,5 @@ export class AgentClient implements Disposable {
     this.connectionStateEmitter.dispose();
     this.sessionUpdateEmitter.dispose();
     this.permissionRequestEmitter.dispose();
-    this.permissionResolvedEmitter.dispose();
   }
 }

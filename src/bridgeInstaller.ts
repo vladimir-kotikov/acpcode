@@ -27,12 +27,12 @@ const bridgeSpec = (kind: Kind): string =>
 /** Installs the bridges the configured agents need. With `update`, every one
  *  is re-resolved against the registry (a newer `latest`, or a newer match of
  *  a pinned range); without it, only a missing bridge or one installed for a
- *  different pin is, so a normal startup never touches the network. Resolves to
- *  whether any install changed. `only` limits it to those kinds. */
+ *  different pin is, so a normal startup never touches the network.
+ *  `only` limits it to those kinds. */
 export async function installBridges(
   update: boolean,
   only?: Kind[],
-): Promise<boolean> {
+): Promise<void> {
   const agents = getAgents();
   const kinds = [...new Set(agents.map(agent => agent.kind))].filter(
     kind => !only || only.includes(kind),
@@ -42,11 +42,11 @@ export async function installBridges(
       "ACP Code: no agents configured, so no bridges to update.",
     );
   }
-  const changed = await Promise.all(
+  await Promise.all(
     kinds.map(async kind => {
       const spec = bridgeSpec(kind);
       if (!update && installedBridge(kind)?.spec === spec) {
-        return false;
+        return;
       }
       // The probe spawns the bridge as this agent would, so a CLI path set
       // in its env (CLAUDE_CODE_EXECUTABLE / CODEX_PATH) is honored.
@@ -54,7 +54,6 @@ export async function installBridges(
       return installWithProgress(agent, spec);
     }),
   );
-  return changed.some(Boolean);
 }
 
 const CHECKED_AT_KEY = "bridgeUpdates.checkedAt";
@@ -115,11 +114,11 @@ export function checkBridgeUpdates(
     );
 }
 
-/** Resolves to whether the install changed; failures are shown, not thrown. */
+/** Failures are shown, not thrown. */
 async function installWithProgress(
   agent: AgentConfig,
   spec: string,
-): Promise<boolean> {
+): Promise<void> {
   const pkg = bridgePackage(agent.kind);
   const cwd =
     vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
@@ -145,7 +144,6 @@ async function installWithProgress(
       : `${pkg} is up to date (${result.version}).`;
     output().appendLine(message);
     void vscode.window.showInformationMessage(`ACP Code: ${message}`);
-    return result.changed;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     output().appendLine(message);
@@ -156,6 +154,5 @@ async function installWithProgress(
         "Show Log",
       )
       .then(choice => choice && output().show());
-    return false;
   }
 }

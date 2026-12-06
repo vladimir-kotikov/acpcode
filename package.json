@@ -14,85 +14,19 @@
   ],
   "type": "module",
   "activationEvents": [
-    "onWebviewPanel:acpcode.sessionViewEditor",
     "onStartupFinished"
   ],
   "main": "./src/extension.ts",
   "contributes": {
-    "viewsContainers": {
-      "activitybar": [
-        {
-          "id": "acpcode",
-          "title": "ACP Code",
-          "icon": "media/icon.svg"
-        }
-      ]
-    },
-    "views": {
-      "acpcode": [
-        {
-          "id": "acpcode.sessions",
-          "name": "Sessions",
-          "type": "tree"
-        },
-        {
-          "id": "acpcode.sessionView",
-          "name": "Session",
-          "type": "webview"
-        }
-      ]
-    },
     "commands": [
       {
         "command": "acpcode.addAgent",
         "title": "Add Agent",
-        "category": "ACP Code",
-        "icon": "$(person-add)"
+        "category": "ACP Code"
       },
       {
         "command": "acpcode.editAgentsConfig",
         "title": "Edit Agents Config",
-        "category": "ACP Code",
-        "icon": "$(gear)"
-      },
-      {
-        "command": "acpcode.refreshSessions",
-        "title": "Refresh Sessions",
-        "category": "ACP Code",
-        "icon": "$(refresh)"
-      },
-      {
-        "command": "acpcode.toggleGroupSessionsByCwd",
-        "title": "Toggle Grouping Sessions by Directory",
-        "category": "ACP Code"
-      },
-      {
-        "command": "acpcode.openSessionInEditor",
-        "title": "Open Session in Editor",
-        "category": "ACP Code",
-        "icon": "$(link-external)"
-      },
-      {
-        "command": "acpcode.openTreeSessionInEditor",
-        "title": "Open Session in Editor",
-        "category": "ACP Code",
-        "icon": "$(link-external)"
-      },
-      {
-        "command": "acpcode.deleteSession",
-        "title": "Delete Session",
-        "category": "ACP Code",
-        "icon": "$(trash)"
-      },
-      {
-        "command": "acpcode.newSession",
-        "title": "New Session",
-        "category": "ACP Code",
-        "icon": "$(add)"
-      },
-      {
-        "command": "acpcode.attachFileToChat",
-        "title": "Attach to ACP Code Chat",
         "category": "ACP Code"
       },
       {
@@ -116,90 +50,12 @@
         "category": "ACP Code"
       }
     ],
-    "menus": {
-      "view/title": [
-        {
-          "command": "acpcode.addAgent",
-          "when": "view == acpcode.sessions",
-          "group": "navigation"
-        },
-        {
-          "command": "acpcode.editAgentsConfig",
-          "when": "view == acpcode.sessions",
-          "group": "navigation"
-        },
-        {
-          "command": "acpcode.refreshSessions",
-          "when": "view == acpcode.sessions",
-          "group": "navigation"
-        },
-        {
-          "command": "acpcode.openSessionInEditor",
-          "when": "view == acpcode.sessionView",
-          "group": "navigation"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "acpcode.openTreeSessionInEditor",
-          "when": "view == acpcode.sessions && viewItem == acpcode.session",
-          "group": "inline"
-        },
-        {
-          "command": "acpcode.openTreeSessionInEditor",
-          "when": "view == acpcode.sessions && viewItem == acpcode.session",
-          "group": "9_acpcode"
-        },
-        {
-          "command": "acpcode.deleteSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.session",
-          "group": "inline"
-        },
-        {
-          "command": "acpcode.deleteSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.session",
-          "group": "9_acpcode"
-        },
-        {
-          "command": "acpcode.newSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.cwdGroup",
-          "group": "inline"
-        },
-        {
-          "command": "acpcode.newSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.cwdGroup",
-          "group": "9_acpcode"
-        },
-        {
-          "command": "acpcode.newSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.agent",
-          "group": "inline"
-        },
-        {
-          "command": "acpcode.newSession",
-          "when": "view == acpcode.sessions && viewItem == acpcode.agent",
-          "group": "9_acpcode"
-        }
-      ],
-      "explorer/context": [
-        {
-          "command": "acpcode.attachFileToChat",
-          "group": "9_acpcode"
-        }
-      ],
-      "editor/title/context": [
-        {
-          "command": "acpcode.attachFileToChat",
-          "group": "9_acpcode"
-        }
-      ]
-    },
     "configuration": {
       "title": "ACP Code",
       "properties": {
         "acpcode.agents": {
           "type": "array",
-          "description": "Configured agents shown in the Sessions view, e.g. Claude profiles mirroring shell aliases like `claude-personal='CLAUDE_CONFIG_DIR=~/.claude-personal claude'`.",
+          "description": "Configured agents served to VS Code Chat, e.g. Claude profiles mirroring shell aliases like `claude-personal='CLAUDE_CONFIG_DIR=~/.claude-personal claude'`.",
           "items": {
             "type": "object",
             "required": [
@@ -244,11 +100,6 @@
             }
           ]
         },
-        "acpcode.groupSessionsByCwd": {
-          "type": "boolean",
-          "default": false,
-          "description": "Group each agent's sessions by their working directory in the Sessions view."
-        },
         "acpcode.agentHost.enabled": {
           "type": "boolean",
           "default": false,
@@ -289,22 +140,18 @@
     }
   },
   "scripts": {
-    "build": "npm run check-types && npm run lint && npm run build:webview",
-    "build:webview": "node esbuild.cjs",
-    "package": "npm run check-types && npm run lint && node esbuild.cjs --production",
+    "build": "npm run check-types && npm run lint",
+    "package": "npm run check-types && npm run lint && node esbuild.cjs",
     "test": "node --test \"src/**/*.test.ts\"",
     "check-types": "tsc --noEmit",
     "lint": "prettier . --write && eslint src --fix && tsc --noEmit",
     "vscode:prepublish": "npm run package",
-    "watch": "npm-run-all -p watch:*",
-    "watch:webview": "node esbuild.cjs --watch",
-    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json"
+    "watch": "tsc --noEmit --watch --project tsconfig.json"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.1",
     "@microsoft/agent-host-protocol": "^1.1.0",
     "diff": "^8.0.4",
-    "ts-pattern": "^5.9.0",
     "ws": "^8.22.1"
   },
   "devDependencies": {
@@ -316,11 +163,6 @@
     "@vscode/test-electron": "^3.0.0",
     "esbuild": "^0.28.1",
     "eslint": "^10.5.0",
-    "highlight.js": "^11.12.0",
-    "htm": "^3.1.1",
-    "marked": "^18.1.3",
-    "npm-run-all": "^4.1.5",
-    "preact": "^10.29.8",
     "prettier": "^3.9.6",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.61.1"
