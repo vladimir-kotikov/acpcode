@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { removeClaudeJob, sessionOwner } from "../claudeJobs.ts";
 import { plainForm, withFreeText } from "../forms.ts";
 import { text, type ToolMeta, withToolMeta } from "../toolMeta.ts";
-import type { AgentKind } from "./kinds.ts";
+import type { AgentKind, ModelCall, ModelCallEvent } from "./kinds.ts";
 
 /** The fallback for a compaction the client's compaction mapping never sees:
  *  Claude Code keeps the summary as a user message, and a bridge that doesn't
@@ -110,6 +110,84 @@ function sharedToolCall(update: SessionUpdate): SessionUpdate {
   return Object.keys(meta).length ? withToolMeta(shared, meta) : shared;
 }
 
+type ApiUsage = {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+};
+type SdkStreamMessage = {
+  sessionId?: unknown;
+  message?: {
+    type?: unknown;
+    parent_tool_use_id?: unknown;
+    event?: {
+      type?: unknown;
+      message?: { id?: unknown; model?: unknown; usage?: ApiUsage };
+      usage?: ApiUsage;
+    };
+  };
+};
+
+/** Reads the main agent's model calls off Claude's raw stream events: a
+ *  call's `message_start` names it and its input, its `message_delta` brings
+ *  the final output count. Only `message_delta` has that count: the raw
+ *  `assistant` messages carry `message_start`'s. */
+// ponytail: every streamed token comes as its own raw notification, the
+// bridge's filter can't pick event types; a `message_delta`-only filter
+// would cut that traffic.
+function modelCallTracker() {
+  const started = new Map<
+    string,
+    Omit<ModelCall, "outputTokens" | "durationMs"> & { startedAt: number }
+  >();
+  return (params: unknown): ModelCallEvent | undefined => {
+    const { sessionId, message } = (params ?? {}) as SdkStreamMessage;
+    const event = message?.event;
+    if (
+      typeof sessionId !== "string" ||
+      message?.type !== "stream_event" ||
+      (message.parent_tool_use_id ?? null) !== null ||
+      !event
+    ) {
+      return undefined;
+    }
+    if (event.type === "message_start") {
+      const { id, model, usage } = event.message ?? {};
+      if (typeof id === "string" && typeof model === "string") {
+        const cached = usage?.cache_read_input_tokens ?? 0;
+        started.set(sessionId, {
+          id,
+          model,
+          // As VS Code counts it: cache reads within the input.
+          inputTokens:
+            (usage?.input_tokens ?? 0) +
+            cached +
+            (usage?.cache_creation_input_tokens ?? 0),
+          cachedTokens: cached,
+          startedAt: Date.now(),
+        });
+      }
+      return undefined;
+    }
+    const call = started.get(sessionId);
+    const outputTokens = event.usage?.output_tokens;
+    if (
+      event.type !== "message_delta" ||
+      !call ||
+      typeof outputTokens !== "number"
+    ) {
+      return undefined;
+    }
+    started.delete(sessionId);
+    const { startedAt, ...rest } = call;
+    return {
+      sessionId,
+      call: { ...rest, outputTokens, durationMs: Date.now() - startedAt },
+    };
+  };
+}
+
 export const claude: AgentKind = {
   label: "Claude",
   description: "Spawns @agentclientprotocol/claude-agent-acp",
@@ -129,4 +207,11 @@ export const claude: AgentKind = {
     withFreeText(plainForm(request), select => `${select.key}_custom`),
   sessionOwner,
   removeJob: removeClaudeJob,
+  modelCalls: {
+    sessionMeta: {
+      claudeCode: { emitRawSDKMessages: [{ type: "stream_event" }] },
+    },
+    method: "_claude/sdkMessage",
+    tracker: modelCallTracker,
+  },
 };

@@ -4,6 +4,19 @@ import { claude } from "./claude.ts";
 import { codex } from "./codex.ts";
 import type { AgentConfig } from "./config.ts";
 
+/** One finished model call: its tokens, and how long its output took to
+ *  stream (from the agent's report of the call starting, by this process's
+ *  clock). */
+export interface ModelCall {
+  id: string;
+  model: string;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  durationMs: number;
+}
+export type ModelCallEvent = { sessionId: string; call: ModelCall };
+
 /** What sets one kind of agent apart. Everything about an agent that isn't
  *  ACP lives in its kind, so code serving every agent never asks which one it
  *  serves. Hooks a kind leaves out mean plain ACP. */
@@ -39,6 +52,15 @@ export interface AgentKind {
   /** Removes what the agent keeps running for a deleted or archived session;
    *  answers what to log. */
   removeJob?: (env: NodeJS.ProcessEnv, sessionId: string) => Promise<string>;
+  /** The main agent's model calls as they finish, for live token stats.
+   *  `sessionMeta` goes into every session request's `_meta` to ask the
+   *  bridge for the notifications `method` names; `tracker()` makes one
+   *  connection's reader of them. */
+  modelCalls?: {
+    sessionMeta: Record<string, unknown>;
+    method: string;
+    tracker: () => (params: unknown) => ModelCallEvent | undefined;
+  };
   /** A short title for a new session, from its first prompt, for an agent
    *  that leaves the prompt as the title. `models` are the session's model
    *  option's values. */

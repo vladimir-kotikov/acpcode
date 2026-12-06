@@ -1292,3 +1292,150 @@ test("a failed MCP tool shows its error", () => {
     { type: "content", content: { type: "text", text: "server unreachable" } },
   ]);
 });
+
+test("a kind's model calls ride on its session requests' _meta and come out as events", async t => {
+  // Claude's raw stream events for one model call of the main agent.
+  const entryPoint = fakeAgent(t, (message, send) => {
+    if (message.method === "session/new") {
+      // Echoes what it was asked for, for the test to see.
+      send({
+        id: message.id,
+        result: { sessionId: "s1", _meta: { asked: message.params._meta } },
+      });
+    }
+    if (message.method !== "session/prompt") {
+      return;
+    }
+    const raw = (event: object) =>
+      send({
+        method: "_claude/sdkMessage",
+        params: {
+          sessionId: "s1",
+          message: { type: "stream_event", parent_tool_use_id: null, event },
+        },
+      });
+    raw({
+      type: "message_start",
+      message: {
+        id: "msg_1",
+        model: "claude-opus",
+        usage: {
+          input_tokens: 2,
+          cache_read_input_tokens: 9268,
+          cache_creation_input_tokens: 18664,
+          output_tokens: 16,
+        },
+      },
+    });
+    raw({ type: "message_delta", usage: { output_tokens: 74 } });
+    send({ id: message.id, result: { stopReason: "end_turn" } });
+  });
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    entryPoint,
+  );
+  const calls: unknown[] = [];
+  client.onModelCall(({ sessionId, call }) =>
+    calls.push({ sessionId, ...call, durationMs: typeof call.durationMs }),
+  );
+
+  const created = await client.newSession();
+  await client.prompt("s1", "hi");
+
+  assert.deepEqual(created._meta?.asked, {
+    claudeCode: { emitRawSDKMessages: [{ type: "stream_event" }] },
+  });
+  assert.deepEqual(calls, [
+    {
+      sessionId: "s1",
+      id: "msg_1",
+      model: "claude-opus",
+      inputTokens: 27934,
+      cachedTokens: 9268,
+      outputTokens: 74,
+      durationMs: "number",
+    },
+  ]);
+});
+
+/** A client of `kind` whose fake agent answers each session request with
+ *  the `_meta` it got. */
+async function echoingSessionMeta(t: TestContext, kind: "claude" | "codex") {
+  const entryPoint = fakeAgent(
+    t,
+    (message, send) => {
+      if (message.method?.startsWith("session/")) {
+        send({
+          id: message.id,
+          result: { sessionId: "s1", _meta: { asked: message.params._meta } },
+        });
+      }
+    },
+    {
+      loadSession: true,
+      sessionCapabilities: { resume: {}, fork: {} },
+    },
+  );
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    {
+      name: "fake",
+      kind,
+      env:
+        kind === "claude"
+          ? { CLAUDE_CODE_EXECUTABLE: "/bin/false" }
+          : { CODEX_PATH: "/bin/false" },
+    },
+    entryPoint,
+  );
+  return client;
+}
+
+test("new, loaded and forked Claude sessions ask for its model calls, a fork's with its fork point", async t => {
+  const client = await echoingSessionMeta(t, "claude");
+  const asked = (response: unknown) =>
+    (response as { _meta?: { asked?: unknown } })._meta?.asked;
+  const modelCalls = {
+    claudeCode: { emitRawSDKMessages: [{ type: "stream_event" }] },
+  };
+
+  const responses = await Promise.all([
+    client.newSession(),
+    client.loadSession("s1"),
+    client.forkSession("s1"),
+    client.forkSession("s1", undefined, { atMessageId: "m1" }),
+  ]);
+
+  assert.deepEqual(responses.map(asked), [
+    modelCalls,
+    modelCalls,
+    modelCalls,
+    {
+      ...modelCalls,
+      jetbrains: { air: { fork: { version: 1, messageId: "m1" } } },
+    },
+  ]);
+});
+
+test("Codex's session requests carry no _meta: it reports no model calls", async t => {
+  const client = await echoingSessionMeta(t, "codex");
+
+  const created = await client.newSession();
+
+  assert.equal(created._meta?.asked, undefined);
+});

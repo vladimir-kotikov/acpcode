@@ -59,7 +59,7 @@ import {
 } from "../acp/agentClient.ts";
 import type { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
-import { KINDS } from "../acp/agents/kinds.ts";
+import { KINDS, type ModelCall } from "../acp/agents/kinds.ts";
 import { agentProcessEnv } from "../acp/bridges.ts";
 import { toolMetaOf } from "../acp/toolMeta.ts";
 import type { Disposable, Output } from "../shared/events.ts";
@@ -140,7 +140,12 @@ interface Run {
   /** The prompt returned: the agent may still answer (see `untilIdle`), but
    *  takes no steering, so a message steered now runs as the next turn. */
   returned?: boolean;
+  /** The agent reported a model call of it (see `onModelCall`). */
+  tracked?: boolean;
 }
+
+/** VS Code's per-model token totals of a turn (`_meta.turnTokenTotals`). */
+type ModelTotals = Omit<ModelCall, "id" | "durationMs">;
 
 /** A chat the agent's output goes to, and its running turn. */
 interface Lane {
@@ -228,6 +233,8 @@ interface Binding extends Lane {
   /** The running turn is one the agent started on its own (see
    *  `startAgentTurn`). */
   agentTurn?: boolean;
+  /** Token totals per model of a turn's finished model calls so far. */
+  modelTotals?: { turnId: string; byModel: Map<string, ModelTotals> };
   /** The running turn's unanswered forms, by input request id. */
   inputs?: Map<string, ElicitationRequestEvent>;
   /** The ACP session's config options, once it's created or loaded. */
@@ -439,11 +446,17 @@ const plainChoice = (
  *  (`{currentTokens, tokenLimit, messagesLength}`, all integers). */
 const CONTEXT_USAGE_META = "copilot.usageInfo";
 
+/** The usage `_meta` key VS Code reads a model call's timing from, for the
+ *  output speed in its live response stats. It drops the call without
+ *  `schemaVersion: 1`, `sdkSessionId` and `eventId`. */
+const MODEL_CALL_META = "vscode.modelCall";
+
 /** A turn's ACP usage as AHP's. VS Code counts cache reads within the input
  *  tokens; agents differ on that (Claude's input excludes the cache), but
  *  both bundled ones count every prompt token in the total. */
-function turnUsage(usage: Usage): UsageInfo {
+function turnUsage(usage: Usage, totals?: ModelTotals[]): UsageInfo {
   return {
+    ...(totals && { _meta: { turnTokenTotals: totals } }),
     inputTokens: Math.max(0, usage.totalTokens - usage.outputTokens),
     outputTokens: usage.outputTokens,
     ...(typeof usage.cachedReadTokens === "number"
@@ -451,6 +464,16 @@ function turnUsage(usage: Usage): UsageInfo {
       : {}),
   };
 }
+
+/** A turn's per-model totals. VS Code's live token count is their output
+ *  sum; without them it adds up every usage report's `outputTokens`. */
+const turnTokenTotals = (
+  binding: Binding,
+  turnId: string,
+): ModelTotals[] | undefined =>
+  binding.modelTotals?.turnId === turnId
+    ? [...binding.modelTotals.byModel.values()]
+    : undefined;
 
 /** A chat's oldest pending message of a kind. Both kinds share
  *  `queuedMessages`; `steeringMessage` only mirrors the newest steering one. */
@@ -948,6 +971,12 @@ export class AcpAgentHost implements Disposable {
         const target = this.byAcpSession.get(`${agentName}\0${sessionId}`);
         if (target) {
           this.onSessionUpdate(target, update);
+        }
+      });
+      client.onModelCall(({ sessionId, call }) => {
+        const target = this.byAcpSession.get(`${agentName}\0${sessionId}`);
+        if (target) {
+          this.onModelCall(target, sessionId, call);
         }
       });
       client.onSessionListChanges(changes =>
@@ -2494,11 +2523,17 @@ export class AcpAgentHost implements Disposable {
       ) {
         await this.untilIdle(binding, client);
       }
-      if (usage) {
+      // A steered run's prompt usage covers all its turns. Its last turn
+      // takes it only with that turn's own totals (VS Code counts those), or
+      // when the agent reports no model calls: else VS Code would add all
+      // the prompt's output to that turn.
+      // ponytail: the input figures stay the whole prompt's.
+      const totals = turnTokenTotals(binding, run.turnId);
+      if (usage && (totals || !run.tracked)) {
         this.server.dispatch(binding.chatUri, {
           type: ActionType.ChatUsage,
           turnId: run.turnId,
-          usage: turnUsage(usage),
+          usage: turnUsage(usage, totals),
         });
       }
       if (failureTitle) {
@@ -3112,6 +3147,62 @@ export class AcpAgentHost implements Disposable {
     this.endTurn(binding, ActionType.ChatTurnComplete);
     this.startTurn(binding, binding.pendingUserText);
     binding.pendingUserText = undefined;
+  }
+
+  /** Adds a finished model call to the running turn's usage, which drives
+   *  VS Code's live response stats: the token count from the per-model
+   *  totals, the speed from `vscode.modelCall`. The turn is our prompt's
+   *  once it's sent (before, calls are the cancelled one's), or one the agent
+   *  started on its own. */
+  private onModelCall(
+    binding: Binding,
+    sessionId: string,
+    call: ModelCall,
+  ): void {
+    const run = binding.run;
+    const turnId = run
+      ? run.prompting && run.turnId
+      : binding.agentTurn && binding.turnId;
+    if (!turnId || binding.turnId !== turnId) {
+      return;
+    }
+    if (run) {
+      run.tracked = true;
+    }
+    if (binding.modelTotals?.turnId !== turnId) {
+      binding.modelTotals = { turnId, byModel: new Map() };
+    }
+    const { byModel } = binding.modelTotals;
+    const sum = byModel.get(call.model);
+    byModel.set(call.model, {
+      model: call.model,
+      inputTokens: (sum?.inputTokens ?? 0) + call.inputTokens,
+      cachedTokens: (sum?.cachedTokens ?? 0) + call.cachedTokens,
+      outputTokens: (sum?.outputTokens ?? 0) + call.outputTokens,
+    });
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatUsage,
+      turnId,
+      usage: {
+        inputTokens: call.inputTokens,
+        outputTokens: call.outputTokens,
+        cacheReadTokens: call.cachedTokens,
+        model: call.model,
+        _meta: {
+          turnTokenTotals: [...byModel.values()],
+          [MODEL_CALL_META]: {
+            schemaVersion: 1,
+            sdkSessionId: sessionId,
+            eventId: call.id,
+            model: call.model,
+            durationMs: call.durationMs,
+            inputTokens: call.inputTokens,
+            outputTokens: call.outputTokens,
+            cacheReadTokens: call.cachedTokens,
+          },
+        },
+      },
+    });
   }
 
   private onSessionUpdate(binding: Binding, update: SessionUpdate): void {

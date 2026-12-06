@@ -33,6 +33,7 @@ import type {
   SessionListChanges,
   SteeringResponse,
 } from "../acp/agentClient.ts";
+import type { ModelCall, ModelCallEvent } from "../acp/agents/kinds.ts";
 import type { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
 import { AcpAgentHost, isPromptTitle, withoutCdInto } from "./acpBridge.ts";
@@ -126,8 +127,16 @@ function setup(
     usage?: unknown,
     failureTitle?: string,
   ) => prompts.shift()!({ stopReason, usage, failureTitle });
+  const modelCallListeners: ((e: ModelCallEvent) => void)[] = [];
+  /** The agent finishing a model call of a session's main agent. */
+  const finishModelCall = (sessionId: string, call: ModelCall) =>
+    modelCallListeners.forEach(l => l({ sessionId, call }));
   const disposable = { dispose: () => undefined };
   const client = {
+    onModelCall: (l: (typeof modelCallListeners)[number]) => {
+      modelCallListeners.push(l);
+      return disposable;
+    },
     canSendImages: () => false,
     canIndexSessions: () => indexed,
     onSessionUpdate: (l: (typeof updateListeners)[number]) => {
@@ -282,6 +291,7 @@ function setup(
     askPermission,
     askForm,
     endPrompt,
+    finishModelCall,
   };
 }
 
@@ -1518,6 +1528,185 @@ test("a turn's token usage reaches its AHP turn, counting cache reads as input",
     outputTokens: 40,
     cacheReadTokens: 500,
   });
+});
+
+const modelCall = (id: string, outputTokens: number, model = "opus") => ({
+  id,
+  model,
+  inputTokens: 600,
+  cachedTokens: 500,
+  outputTokens,
+  durationMs: 2000,
+});
+
+test("each finished model call updates the running turn's usage for VS Code's live stats", async () => {
+  const t = await withRunningTurn();
+
+  t.finishModelCall("draft", modelCall("msg_1", 74));
+  t.finishModelCall("draft", modelCall("msg_2", 160));
+  t.finishModelCall("draft", modelCall("msg_3", 16, "haiku"));
+  await settle();
+
+  assert.deepEqual(t.state().activeTurn?.usage, {
+    inputTokens: 600,
+    outputTokens: 16,
+    cacheReadTokens: 500,
+    model: "haiku",
+    _meta: {
+      turnTokenTotals: [
+        {
+          model: "opus",
+          inputTokens: 1200,
+          cachedTokens: 1000,
+          outputTokens: 234,
+        },
+        {
+          model: "haiku",
+          inputTokens: 600,
+          cachedTokens: 500,
+          outputTokens: 16,
+        },
+      ],
+      "vscode.modelCall": {
+        schemaVersion: 1,
+        sdkSessionId: "draft",
+        eventId: "msg_3",
+        model: "haiku",
+        durationMs: 2000,
+        inputTokens: 600,
+        outputTokens: 16,
+        cacheReadTokens: 500,
+      },
+    },
+  });
+});
+
+test("a turn's final usage keeps its model calls' totals, so VS Code doesn't count them twice", async () => {
+  const t = await withRunningTurn();
+  t.finishModelCall("draft", modelCall("msg_1", 40));
+
+  // The prompt's own usage differs from the call's: the turn's figures are
+  // the prompt's, only the totals are the calls'.
+  t.endPrompt("end_turn", {
+    inputTokens: 10,
+    cachedReadTokens: 700,
+    cachedWriteTokens: 290,
+    outputTokens: 40,
+    totalTokens: 1040,
+  });
+  await settle();
+
+  assert.deepEqual(t.state().turns[0].usage, {
+    _meta: {
+      turnTokenTotals: [
+        {
+          model: "opus",
+          inputTokens: 600,
+          cachedTokens: 500,
+          outputTokens: 40,
+        },
+      ],
+    },
+    inputTokens: 1000,
+    outputTokens: 40,
+    cacheReadTokens: 700,
+  });
+});
+
+test("a model call with no turn running reports no usage", async () => {
+  const t = await withRunningTurn();
+  t.endPrompt();
+  await settle();
+
+  t.finishModelCall("draft", modelCall("msg_1", 40));
+  await settle();
+
+  assert.equal(t.state().turns[0].usage, undefined);
+  assert.equal(t.state().activeTurn, undefined);
+});
+
+test("a turn the agent starts on its own gets its model calls' usage too", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+  t.host.idleWaitMs = 20;
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "The subagent is done." },
+  });
+  t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
+
+  t.finishModelCall("draft", modelCall("msg_9", 50));
+
+  assert.equal(
+    t.state().activeTurn?.message.origin?.kind,
+    "systemNotification",
+  );
+  assert.deepEqual(t.state().activeTurn?.usage?._meta?.turnTokenTotals, [
+    { model: "opus", inputTokens: 600, cachedTokens: 500, outputTokens: 50 },
+  ]);
+});
+
+/** A prompt whose first turn made a model call and a steering message the
+ *  agent took, which runs on as a turn of its own. */
+async function withSteeredTurn() {
+  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+  t.finishModelCall("draft", modelCall("msg_1", 40));
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  await settle();
+  return t;
+}
+const promptUsage = {
+  inputTokens: 10,
+  cachedReadTokens: 700,
+  cachedWriteTokens: 290,
+  outputTokens: 65,
+  totalTokens: 1065,
+};
+
+test("a steered turn counts only its own model calls", async () => {
+  const t = await withSteeredTurn();
+
+  t.finishModelCall("draft", modelCall("msg_2", 25));
+  t.endPrompt("end_turn", promptUsage);
+  await settle();
+
+  const [first, steered] = t.state().turns;
+  assert.deepEqual(
+    [
+      first.usage?._meta?.turnTokenTotals,
+      steered.usage?._meta?.turnTokenTotals,
+    ],
+    [
+      [
+        {
+          model: "opus",
+          inputTokens: 600,
+          cachedTokens: 500,
+          outputTokens: 40,
+        },
+      ],
+      [
+        {
+          model: "opus",
+          inputTokens: 600,
+          cachedTokens: 500,
+          outputTokens: 25,
+        },
+      ],
+    ],
+  );
+});
+
+test("a steered turn without model calls of its own isn't given the whole prompt's usage", async () => {
+  const t = await withSteeredTurn();
+
+  t.endPrompt("end_turn", promptUsage);
+  await settle();
+
+  const [first, steered] = t.state().turns;
+  assert.equal(first.usage?.outputTokens, 40);
+  assert.equal(steered.usage, undefined);
 });
 
 test("the agent's context window usage fills the session's context gauge", async () => {

@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 import { Emitter, type Disposable, type Output } from "../shared/events.ts";
 import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import type { AgentConfig } from "./agents/config.ts";
-import { KINDS, type AgentKind } from "./agents/kinds.ts";
+import { KINDS, type AgentKind, type ModelCallEvent } from "./agents/kinds.ts";
 import { agentProcessEnv, bridgeEntryPoint } from "./bridges.ts";
 import { plainForm, type Form } from "./forms.ts";
 import { text, type ToolMeta } from "./toolMeta.ts";
@@ -451,6 +451,10 @@ export class AgentClient implements Disposable {
   readonly onPermissionResolved = this.permissionResolvedEmitter.event;
   /** Only with `elicitation` on; see the constructor. */
   readonly onElicitationRequest = this.elicitationRequestEmitter.event;
+  private readonly modelCallEmitter = new Emitter<ModelCallEvent>();
+  /** The main agent's finished model calls, for an agent whose kind reports
+   *  them (see `AgentKind.modelCalls`). */
+  readonly onModelCall = this.modelCallEmitter.event;
 
   /** `elicitation`: tell the agent it can ask the user to fill in forms,
    *  for a frontend that answers `onElicitationRequest`. The agent waits for
@@ -604,6 +608,21 @@ export class AgentClient implements Disposable {
           });
         });
       });
+
+    const modelCalls = this.kind?.modelCalls;
+    if (modelCalls) {
+      const track = modelCalls.tracker();
+      app.onNotification(
+        modelCalls.method,
+        { parse: params => params },
+        ctx => {
+          const event = track(ctx.params);
+          if (event) {
+            this.modelCallEmitter.fire(event);
+          }
+        },
+      );
+    }
 
     const connection = app.connect(stream);
     this.agent = connection.agent;
@@ -810,6 +829,15 @@ export class AgentClient implements Disposable {
     return sessions;
   }
 
+  /** A session request's `_meta`: the kind's ask for model calls, and
+   *  `extra`. */
+  private sessionMeta(extra?: Record<string, unknown>): {
+    _meta?: Record<string, unknown>;
+  } {
+    const _meta = { ...this.kind?.modelCalls?.sessionMeta, ...extra };
+    return Object.keys(_meta).length ? { _meta } : {};
+  }
+
   async newSession(
     cwd?: string,
     additionalDirectories?: string[],
@@ -817,6 +845,7 @@ export class AgentClient implements Disposable {
     return this.requireAgent().request<NewSessionResponse>(
       methods.agent.session.new,
       {
+        ...this.sessionMeta(),
         cwd: cwd ?? this.cwd,
         mcpServers: [],
         ...this.directories(additionalDirectories),
@@ -841,6 +870,7 @@ export class AgentClient implements Disposable {
     const response = await this.requireAgent().request(
       methods.agent.session.resume,
       {
+        ...this.sessionMeta(),
         sessionId,
         cwd,
         mcpServers: [],
@@ -897,6 +927,7 @@ export class AgentClient implements Disposable {
     return this.requireAgent().request<LoadSessionResponse | void>(
       methods.agent.session.load,
       {
+        ...this.sessionMeta(),
         sessionId,
         cwd: cwd ?? this.cwd,
         mcpServers: [],
@@ -929,13 +960,15 @@ export class AgentClient implements Disposable {
         ...this.directories(additionalDirectories),
         // claude-agent-acp's fork point (its AIR extension): copy the history
         // up to this message instead of all of it.
-        ...(atMessageId && {
-          _meta: {
-            jetbrains: {
-              air: { fork: { version: 1, messageId: atMessageId } },
-            },
-          },
-        }),
+        ...this.sessionMeta(
+          atMessageId
+            ? {
+                jetbrains: {
+                  air: { fork: { version: 1, messageId: atMessageId } },
+                },
+              }
+            : undefined,
+        ),
       },
     );
   }

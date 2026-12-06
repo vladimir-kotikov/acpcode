@@ -133,3 +133,66 @@ test("an update that isn't a tool call passes as is", () => {
 
   assert.equal(claude.mapUpdate!(message), message);
 });
+
+/** Claude's raw stream event, as `_claude/sdkMessage` params. */
+const rawEvent = (
+  sessionId: string,
+  event: object,
+  parent: string | null = null,
+) => ({
+  sessionId,
+  message: { type: "stream_event", parent_tool_use_id: parent, event },
+});
+const messageStart = (id: string) => ({
+  type: "message_start",
+  message: {
+    id,
+    model: "claude-opus",
+    usage: { input_tokens: 2, cache_read_input_tokens: 100, output_tokens: 1 },
+  },
+});
+const messageDelta = (output_tokens: number) => ({
+  type: "message_delta",
+  usage: { output_tokens },
+});
+
+test("a model call ends at its message_delta, with the final output count", t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const track = claude.modelCalls!.tracker();
+
+  const started = track(rawEvent("s1", messageStart("msg_1")));
+  t.mock.timers.tick(1500);
+  const ended = track(rawEvent("s1", messageDelta(74)));
+
+  assert.equal(started, undefined);
+  assert.deepEqual(ended, {
+    sessionId: "s1",
+    call: {
+      id: "msg_1",
+      model: "claude-opus",
+      inputTokens: 102,
+      cachedTokens: 100,
+      outputTokens: 74,
+      durationMs: 1500,
+    },
+  });
+});
+
+test("model calls are tracked per session, and a subagent's are left out", () => {
+  const track = claude.modelCalls!.tracker();
+
+  track(rawEvent("s1", messageStart("msg_1")));
+  track(rawEvent("s2", messageStart("msg_2")));
+  track(rawEvent("s1", messageStart("msg_sub"), "toolu_1"));
+  const subagent = track(rawEvent("s1", messageDelta(5), "toolu_1"));
+  const s2 = track(rawEvent("s2", messageDelta(20)));
+  const s1 = track(rawEvent("s1", messageDelta(10)));
+  const unstarted = track(rawEvent("s1", messageDelta(30)));
+
+  assert.equal(subagent, undefined);
+  assert.deepEqual(
+    [s1?.call.id, s1?.call.outputTokens, s2?.call.id, s2?.call.outputTokens],
+    ["msg_1", 10, "msg_2", 20],
+  );
+  assert.equal(unstarted, undefined);
+});
