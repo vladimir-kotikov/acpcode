@@ -158,16 +158,28 @@ export function activate(context: vscode.ExtensionContext) {
 
 const AGENT_HOST_NAME = "ACP Code";
 
-/** Stable across restarts so the workspace setting written by
- *  `connectChatToAgentHost` keeps working. */
+/** Stable across restarts so the setting written by `connectChatToAgentHost`
+ *  keeps working. Kept in global storage, which all profiles share, not
+ *  globalState, which they don't: the Agents window runs in its own "Agents"
+ *  profile and would otherwise mint a token of its own. */
 function agentHostToken(context: vscode.ExtensionContext): string {
-  const key = "agentHost.connectionToken";
-  let token = context.globalState.get<string>(key);
-  if (!token) {
-    token = randomBytes(24).toString("base64url");
-    void context.globalState.update(key, token);
+  const file = path.join(agentHostDir(context), "token");
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {}
+  // Seeded from globalState, where earlier versions kept it, so the token
+  // already in the user's settings stays valid.
+  const token =
+    context.globalState.get<string>("agentHost.connectionToken") ??
+    randomBytes(24).toString("base64url");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(file, token, { flag: "wx", mode: 0o600 });
+    return token;
+  } catch {
+    // Another window got there first.
+    return fs.readFileSync(file, "utf8");
   }
-  return token;
 }
 
 /** State shared with the detached host (`ahp/hostMain.ts`). Global storage,
