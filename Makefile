@@ -1,4 +1,4 @@
-.PHONY: vsix prod install lint deps
+.PHONY: prod install lint deps
 STAGE := build/vsix
 
 deps:
@@ -6,9 +6,6 @@ deps:
 
 lint: deps
 	npm run lint
-
-vsix: deps
-	npx @vscode/vsce package
 
 prod: deps lint
 	rm -rf dist $(STAGE)

@@ -623,23 +623,20 @@ export interface AgentHostEnvironment {
   unloadAfterMs(): number;
   /** Last-seen ACP config options per agent name, persisted so model lists
    *  and config pickers are there before any of its sessions is opened. */
-  configCache: {
-    load(): Record<string, SessionConfigOption[]>;
-    save(cache: Record<string, SessionConfigOption[]>): void;
-  };
+  configCache: JsonCache<SessionConfigOption[]>;
   /** Per agent name, whether it accepts image prompts — VS Code only lets
    *  users attach images to models that say so. */
-  imageCache: {
-    load(): Record<string, boolean>;
-    save(cache: Record<string, boolean>): void;
-  };
+  imageCache: JsonCache<boolean>;
   /** Per `${agent}\0${sessionId}`, a session's directories beyond its cwd:
    *  the agents' session lists don't report them, so a reload would lose
    *  them. */
-  directoryCache: {
-    load(): Record<string, string[]>;
-    save(cache: Record<string, string[]>): void;
-  };
+  directoryCache: JsonCache<string[]>;
+}
+
+/** A persisted per-key record. */
+export interface JsonCache<T> {
+  load(): Record<string, T>;
+  save(cache: Record<string, T>): void;
 }
 
 /** Exposes the configured ACP agents through an `AhpServer`, so VS Code's

@@ -60,7 +60,6 @@ export const isSelect = (property: Property): boolean =>
 export const isText = (property: Property | undefined): boolean =>
   property?.type === "string" && !choicesOf(property)?.length;
 
-/** One question per property of the request's schema. */
 /** ACP's request for a form. */
 export interface FormRequest {
   message: string;

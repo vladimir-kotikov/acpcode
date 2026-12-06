@@ -7,14 +7,8 @@ import type { AgentConfig } from "./agents/config.ts";
  *  per agent name. */
 export class AgentConnectionPool implements Disposable {
   private readonly clients = new Map<string, AgentClient>();
-  // Tracks connects still in flight so concurrent callers for the same agent
-  // (several chats opening at once) share the
-  // one attempt instead of racing to create duplicates — `clients` only gets
-  // its entry once `client.connect()` resolves, so without this, every
-  // caller that arrives before that finishes sees no cached client and
-  // spawns its own subprocess + output channel, and only the last one to
-  // finish ends up in `clients` — every earlier one leaks (never disposed)
-  // while other code may still be holding onto it.
+  // Connects in flight, so concurrent callers for one agent share the attempt
+  // instead of each spawning (and leaking) its own subprocess.
   private readonly connecting = new Map<string, Promise<AgentClient>>();
   // One log per agent, named after it (an output channel in the extension).
   private readonly createOutput: (agentName: string) => Output;

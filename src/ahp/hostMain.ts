@@ -8,7 +8,7 @@ import { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
 import { setBridgesDir } from "../acp/bridges.ts";
 import type { Output } from "../shared/events.ts";
-import { AcpAgentHost } from "./acpBridge.ts";
+import { AcpAgentHost, type JsonCache } from "./acpBridge.ts";
 import {
   hostFiles,
   isAlive,
@@ -93,6 +93,11 @@ const folders = (): string[] => {
   return windowFolders(windows);
 };
 
+const jsonCache = <T>(file: string): JsonCache<T> => ({
+  load: () => readJson<Record<string, T>>(file) ?? {},
+  save: cache => fs.writeFileSync(file, JSON.stringify(cache)),
+});
+
 // Chat shows the agents' forms as questions (see `onElicitationRequest`).
 const pool = new AgentConnectionPool(name => output(`[${name}] `), {
   elicitation: true,
@@ -102,18 +107,9 @@ const host = new AcpAgentHost(pool, log, {
   folders,
   filterByWorkspace: () => filterByWorkspace,
   unloadAfterMs: () => unloadAfter * 1000,
-  configCache: {
-    load: () => readJson(files.configOptions) ?? {},
-    save: cache => fs.writeFileSync(files.configOptions, JSON.stringify(cache)),
-  },
-  directoryCache: {
-    load: () => readJson(files.directories) ?? {},
-    save: cache => fs.writeFileSync(files.directories, JSON.stringify(cache)),
-  },
-  imageCache: {
-    load: () => readJson(files.imageSupport) ?? {},
-    save: cache => fs.writeFileSync(files.imageSupport, JSON.stringify(cache)),
-  },
+  configCache: jsonCache(files.configOptions),
+  directoryCache: jsonCache(files.directories),
+  imageCache: jsonCache(files.imageSupport),
 });
 
 fs.mkdirSync(files.windows, { recursive: true });

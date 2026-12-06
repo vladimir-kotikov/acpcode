@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { type AgentConfig, agentEnv } from "./agents/config.ts";
 import { KINDS } from "./agents/kinds.ts";
+import { readJson } from "../ahp/hostFiles.ts";
 
 type Kind = AgentConfig["kind"];
 
@@ -106,15 +107,8 @@ export const bridgePackage = (kind: Kind): string => bridgeOf(kind).packageName;
  *  registry). */
 export type InstalledBridge = { version: string; spec: string };
 
-export function installedBridge(kind: Kind): InstalledBridge | undefined {
-  try {
-    return JSON.parse(
-      fs.readFileSync(path.join(kindDir(kind), "current.json"), "utf8"),
-    ) as InstalledBridge;
-  } catch {
-    return undefined;
-  }
-}
+export const installedBridge = (kind: Kind): InstalledBridge | undefined =>
+  readJson<InstalledBridge>(path.join(kindDir(kind), "current.json"));
 
 /** Atomic, so another process never reads half a file. */
 function writeCurrent(kind: Kind, current: InstalledBridge): void {
