@@ -258,3 +258,16 @@ test("model calls are tracked per session, and a subagent's are left out", () =>
   );
   assert.equal(unstarted, undefined);
 });
+test("skills are mentioned as /name; Claude Code's own commands and MCP prompts aren't skills", () => {
+  const skillText = (name: string) =>
+    claude.skillText!({ name, description: "" });
+
+  assert.equal(skillText("simplify"), "/simplify");
+  assert.equal(
+    skillText("ponytail:ponytail-review"),
+    "/ponytail:ponytail-review",
+  );
+  assert.equal(skillText("compact"), undefined);
+  assert.equal(skillText("mcp:server:prompt"), undefined);
+  assert.equal(skillText("__remote-workflow"), undefined);
+});

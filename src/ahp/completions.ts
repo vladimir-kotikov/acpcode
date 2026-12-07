@@ -24,37 +24,33 @@ interface Token {
 const isSpace = (ch: string | undefined): boolean =>
   ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
 
-/** A `/command` being typed as the first word of the input. */
-export function slashToken(text: string, offset: number): Token | undefined {
-  let start = 0;
-  while (start < offset && isSpace(text[start])) {
-    start++;
-  }
-  if (text[start] !== "/") {
-    return undefined;
-  }
-  for (let i = start + 1; i < offset; i++) {
-    if (isSpace(text[i])) {
-      return undefined;
-    }
-  }
-  return {
-    typed: text.slice(start + 1, offset),
-    rangeStart: start,
-    rangeEnd: offset,
-  };
+/** A `/word` being typed at the cursor; `first` if it's the input's first
+ *  word, the only place a command runs. */
+export function slashToken(
+  text: string,
+  offset: number,
+): (Token & { first: boolean }) | undefined {
+  const token = wordToken(text, offset, "/");
+  return token && { ...token, first: !text.slice(0, token.rangeStart).trim() };
 }
 
 /** An `@file` / `#file` mention being typed at the cursor. */
-export function mentionToken(
+export const mentionToken = (
   text: string,
   offset: number,
+): (Token & { trigger: string }) | undefined => wordToken(text, offset, "@#");
+
+/** A word starting with one of `triggers` being typed at the cursor. */
+function wordToken(
+  text: string,
+  offset: number,
+  triggers: string,
 ): (Token & { trigger: string }) | undefined {
   for (let i = offset - 1; i >= 0; i--) {
     if (isSpace(text[i])) {
       return undefined;
     }
-    if (text[i] === "@" || text[i] === "#") {
+    if (triggers.includes(text[i])) {
       return i === 0 || isSpace(text[i - 1])
         ? {
             trigger: text[i],
@@ -68,20 +64,51 @@ export function mentionToken(
   return undefined;
 }
 
+/** How well `name` matches `typed`: by prefix, then substring, then in
+ *  order with gaps; -1 if not at all. */
+export function matchRank(name: string, text: string): number {
+  const lower = name.toLowerCase();
+  const typed = text.toLowerCase();
+  if (lower.startsWith(typed)) {
+    return 0;
+  }
+  if (lower.includes(typed)) {
+    return 1;
+  }
+  let at = 0;
+  for (const ch of typed) {
+    at = lower.indexOf(ch, at) + 1;
+    if (!at) {
+      return -1;
+    }
+  }
+  return 2;
+}
+
+/** The agent's commands as the `/word` at `token` can complete: any command
+ *  as the input's first word, only skills after it. `skillText` is what
+ *  mentions a skill, if `command` is one (see `AgentKind.skillText`). */
 export function commandItems(
   commands: AvailableCommand[],
-  token: Token,
+  token: Token & { first: boolean },
+  skillText?: (command: AvailableCommand) => string | undefined,
 ): CompletionItem[] {
-  const typed = token.typed.toLowerCase();
   return commands
-    .filter(command => command.name.toLowerCase().startsWith(typed))
-    .map(command => ({
-      insertText: `/${command.name} `,
+    .flatMap(command => {
+      const skill = skillText?.(command);
+      const text = token.first ? (skill ?? `/${command.name}`) : skill;
+      const rank =
+        text === undefined ? -1 : matchRank(command.name, token.typed);
+      return text === undefined || rank < 0 ? [] : [{ command, text, rank }];
+    })
+    .sort((a, b) => a.rank - b.rank)
+    .map(({ command, text }) => ({
+      insertText: `${text} `,
       rangeStart: token.rangeStart,
       rangeEnd: token.rangeEnd,
       attachment: {
         type: MessageAttachmentKind.Simple,
-        label: `/${command.name}`,
+        label: text,
         // VS Code's chat input reads these keys for a command's description
         // and argument placeholder.
         _meta: {

@@ -177,3 +177,11 @@ test("a title is a reply's first line without its wrapping", () => {
   assert.equal(titleOfReply("x".repeat(100)).length, 80);
   assert.equal(titleOfReply("\n"), "");
 });
+
+test("skills are the $-named commands, mentioned by their name", () => {
+  const skillText = (name: string) =>
+    codex.skillText!({ name, description: "" });
+
+  assert.equal(skillText("$run-codex"), "$run-codex");
+  assert.equal(skillText("review"), undefined);
+});

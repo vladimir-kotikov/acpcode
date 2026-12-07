@@ -2325,7 +2325,13 @@ export class AcpAgentHost implements Disposable {
     if (slash) {
       // Empty until the agent announces its commands, just after the session
       // starts; they're per session (a project can add its own).
-      return { items: commandItems(binding.commands ?? [], slash) };
+      return {
+        items: commandItems(
+          binding.commands ?? [],
+          slash,
+          KINDS[binding.agent.kind].skillText,
+        ),
+      };
     }
     const mention = mentionToken(params.text, params.offset);
     if (!mention) {

@@ -164,6 +164,9 @@ export const codex: AgentKind = {
   bridge,
   permissionsKey: "codex.permissionsPreset",
   formOf,
+  // codex-acp lists skills as `$<skill>`, the way Codex mentions one, and
+  // runs no command named so.
+  skillText: ({ name }) => (name.startsWith("$") ? name : undefined),
   // Each model in turn; only the last one's failure is told.
   titleOf: (env, prompt, models) =>
     titleModels(models).reduce<Promise<string>>(

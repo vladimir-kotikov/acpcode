@@ -1,4 +1,7 @@
-import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
+import type {
+  AvailableCommand,
+  SessionUpdate,
+} from "@agentclientprotocol/sdk/unstable";
 import type { Form, FormRequest } from "../forms.ts";
 import { claude } from "./claude.ts";
 import { codex } from "./codex.ts";
@@ -40,6 +43,10 @@ export interface AgentKind {
   permissionsKey: string;
   /** An update as it arrives, in terms every agent shares. */
   mapUpdate?: (update: SessionUpdate) => SessionUpdate;
+  /** What mentions `command` anywhere in a prompt, if it's a skill: a
+   *  command only runs as the prompt's first word, a skill mentioned anywhere
+   *  is one the model is asked to use. ACP doesn't tell them apart. */
+  skillText?: (command: AvailableCommand) => string | undefined;
   /** ACP's request for a form, in terms every agent shares; one question per
    *  property without it. */
   formOf?: (request: FormRequest) => Form;

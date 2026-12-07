@@ -187,6 +187,40 @@ function modelCallTracker() {
     };
   };
 }
+/** Claude Code's own commands in claude-agent-acp's list (0.68.0); the rest
+ *  are skills, bundled ones included. */
+// ponytail: hand-kept, a new built-in shows mid-prompt until added here.
+const BUILTIN_COMMANDS = new Set([
+  "agents",
+  "auto-mode-setup",
+  "autocompact",
+  "color",
+  "compact",
+  "config",
+  "context",
+  "cost",
+  "effort",
+  "extra-usage",
+  "fast",
+  "goal",
+  "heapdump",
+  "init",
+  "insights",
+  "mcp",
+  "model",
+  "pr-comments",
+  "recap",
+  "release-notes",
+  "reload-skills",
+  "rename",
+  "review",
+  "security-review",
+  "team-onboarding",
+  "todos",
+  "usage",
+  "usage-credits",
+  "workflow-launch-exec",
+]);
 
 export const claude: AgentKind = {
   label: "Claude",
@@ -201,6 +235,11 @@ export const claude: AgentKind = {
   },
   permissionsKey: "permissionMode",
   mapUpdate: update => sharedToolCall(compactSummaryAsToolCall(update)),
+  // MCP prompts (`mcp:`) and hidden commands (`__`) aren't skills either.
+  skillText: ({ name }) =>
+    BUILTIN_COMMANDS.has(name) || /^(mcp:|__)/.test(name)
+      ? undefined
+      : `/${name}`,
   // AskUserQuestion's form follows each select with a `<key>_custom` box for
   // its "Other" answer.
   formOf: request => {
