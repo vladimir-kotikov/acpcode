@@ -1,9 +1,10 @@
 // node --test src/ahp/acpBridge.test.ts
-import type {
-  PermissionOption,
-  SessionInfo,
-  SessionUpdate,
-  ToolCallUpdate,
+import {
+  RequestError,
+  type PermissionOption,
+  type SessionInfo,
+  type SessionUpdate,
+  type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable";
 import {
   ActionType,
@@ -66,6 +67,16 @@ function setup(
     afterReplay,
     closable = true,
     closing,
+    signedOut,
+    signIn = () => {
+      signedOut = undefined;
+      return Promise.resolve();
+    },
+    signInMethods = [
+      { id: "login", name: "Subscription" },
+      { id: "console", name: "Console" },
+    ],
+    knownOptions = false,
   }: {
     indexed?: boolean;
     /** The agent's env: a fake `claude` and its config dir. */
@@ -83,6 +94,13 @@ function setup(
     /** Whether the agent can close sessions, and what closing one does. */
     closable?: boolean;
     closing?: Promise<void>;
+    /** What the agent refuses until signed in: making sessions, or prompts. */
+    signedOut?: "sessions" | "prompts";
+    /** What signing in does; by default it signs in. */
+    signIn?: (signal: AbortSignal) => Promise<void>;
+    signInMethods?: { id: string; name: string }[];
+    /** Whether the agent's options are cached from an earlier session. */
+    knownOptions?: boolean;
   } = {},
 ) {
   const theAgent = {
@@ -198,13 +216,27 @@ function setup(
     },
     newSession: () => {
       calls.push({ method: "newSession", args: [] });
-      return Promise.resolve({ sessionId: "draft" });
+      return signedOut === "sessions"
+        ? Promise.reject(RequestError.authRequired())
+        : Promise.resolve({ sessionId: "draft" });
     },
     // Turns run until the test ends them with `endPrompt`.
     prompt: (...args: unknown[]) => {
       calls.push({ method: "prompt", args });
-      return new Promise(resolve => prompts.push(resolve));
+      return signedOut === "prompts"
+        ? Promise.reject(RequestError.authRequired())
+        : new Promise(resolve => prompts.push(resolve));
     },
+    signInMethods: () => signInMethods,
+    signIn: (method: string, signal: AbortSignal) => {
+      calls.push({ method: "signIn", args: [method, signal] });
+      return signIn(signal);
+    },
+    authStatus: () =>
+      Promise.resolve({
+        state: "authenticated",
+        accounts: [{ label: "Max", email: "me@example.com", active: true }],
+      }),
     canSteer: () => steering !== undefined,
     steer: (...args: unknown[]) => {
       calls.push({ method: "steer", args });
@@ -243,7 +275,10 @@ function setup(
       folders: () => ["/w"],
       filterByWorkspace: () => false,
       unloadAfterMs: () => 0,
-      configCache: { load: () => ({}), save: () => undefined },
+      configCache: {
+        load: () => (knownOptions ? { [theAgent.name]: [] } : {}),
+        save: () => undefined,
+      },
       imageCache: { load: () => ({}), save: () => undefined },
       directoryCache: {
         load: () => directories,
@@ -2173,6 +2208,221 @@ const noticesOf = (turn: { responseParts: readonly ResponsePart[] }) =>
 
 const elicitationsResolved = (calls: { method: string; args: unknown[] }[]) =>
   calls.filter(c => c.method === "resolveElicitation").map(c => c.args);
+
+/** Chat answering the turn's sign-in question with `method`, or declining. */
+function answerSignIn(
+  t: Awaited<ReturnType<typeof withRunningTurn>>,
+  method?: string,
+) {
+  const part = t.state().activeTurn?.responseParts.at(-1);
+  assert.equal(part?.kind, ResponsePartKind.InputRequest);
+  const { request } = part as { request: { id: string; message?: string } };
+  assert.match(request.message ?? "", /isn't signed in/);
+  t.clientAction(t.chat, {
+    type: ActionType.ChatInputCompleted,
+    requestId: request.id,
+    response: method
+      ? ChatInputResponseKind.Accept
+      : ChatInputResponseKind.Decline,
+    answers: method && {
+      method: {
+        state: ChatInputAnswerState.Submitted,
+        value: { kind: ChatInputAnswerValueKind.Selected, value: method },
+      },
+    },
+  } as StateAction);
+  return settle();
+}
+
+const signIns = (calls: { method: string; args: unknown[] }[]) =>
+  calls.filter(c => c.method === "signIn").map(c => c.args[0]);
+
+const errorOf = (
+  turn: { responseParts: readonly ResponsePart[] } | undefined,
+) =>
+  turn?.responseParts.flatMap(part =>
+    part.kind === ResponsePartKind.Error ? [part.error.message] : [],
+  );
+
+const cancelTurn = (t: Awaited<ReturnType<typeof withRunningTurn>>) => {
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnCancelled,
+    turnId: "t1",
+    duration: 0,
+  } as StateAction);
+  return settle();
+};
+
+test("a prompt the agent refuses until signed in asks how to sign in, then runs again", async () => {
+  const t = await withRunningTurn({ signedOut: "prompts" });
+
+  await answerSignIn(t, "console");
+  await settle();
+
+  assert.deepEqual(signIns(t.calls), ["console"]);
+  assert.deepEqual(t.prompted(), ["first", "first"]);
+  t.endPrompt();
+  await settle();
+  assert.deepEqual(noticesOf(t.state().turns[0]), [
+    "Finish signing in to Claude in your browser.",
+    "Signed in to Claude (Max, me@example.com).",
+  ]);
+});
+
+test("a session the agent refuses until signed in is made by its first turn, once signed in", async () => {
+  const t = await withRunningTurn({
+    agentKind: "codex",
+    signedOut: "sessions",
+  });
+
+  // Created all the same, so the turn can ask.
+  assert.equal(
+    (t.host.server.stateOf(t.draft) as SessionState).lifecycle,
+    "ready",
+  );
+  await answerSignIn(t, "login");
+  await settle();
+
+  // The prompt goes to the session made once signed in.
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "prompt").map(c => c.args[0]),
+    ["draft"],
+  );
+  assert.equal(
+    noticesOf(t.state().activeTurn!).at(-1),
+    "Signed in to Codex (Max, me@example.com).",
+  );
+});
+
+test("a first turn sent before a refused creation settles still signs in", async () => {
+  const t = await withRunningTurn({
+    agentKind: "codex",
+    signedOut: "sessions",
+    knownOptions: true,
+  });
+
+  await answerSignIn(t, "login");
+  await settle();
+
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "prompt").map(c => c.args[0]),
+    ["draft"],
+  );
+});
+
+test("declining to sign in ends the turn quietly, saying the message wasn't sent", async () => {
+  const t = await withRunningTurn({ signedOut: "prompts" });
+
+  await answerSignIn(t);
+
+  const turn = t.state().turns.at(-1);
+  assert.equal(turn?.state, TurnState.Cancelled);
+  assert.deepEqual(noticesOf(turn!), [
+    "Claude isn't signed in, so your message wasn't sent.",
+  ]);
+  assert.deepEqual(signIns(t.calls), []);
+});
+
+test("a session waiting to sign in is only made by its first turn, with the config and directories set meanwhile", async () => {
+  const t = setup({}, { agentKind: "codex", signedOut: "sessions" });
+  const draft = "ahp-session:/acp-codex/draft";
+  await (t.hooks.handlers.createSession as (p: unknown) => Promise<null>)({
+    channel: draft,
+    provider: "acp-codex",
+  });
+  await settle();
+
+  t.clientAction(draft, {
+    type: ActionType.SessionConfigChanged,
+    config: { "acp.mode": "plan" },
+  } as StateAction);
+  t.clientAction(draft, {
+    type: ActionType.SessionWorkingDirectorySet,
+    directory: "file:///more",
+  });
+  await settle();
+
+  // Only the refused creation: nothing else asks the agent meanwhile.
+  assert.deepEqual(
+    t.calls
+      .map(c => c.method)
+      .filter(m => ["newSession", "resumeSession"].includes(m)),
+    ["newSession"],
+  );
+  assert.equal(
+    (t.host.server.stateOf(draft) as SessionState).config?.values["acp.mode"],
+    "plan",
+  );
+});
+
+test("a failed sign-in fails the turn with its reason", async () => {
+  const t = await withRunningTurn({
+    signedOut: "prompts",
+    signIn: () =>
+      Promise.reject(new Error("Subscription sign-in failed: nope")),
+  });
+
+  await answerSignIn(t, "login");
+  await settle();
+
+  assert.deepEqual(errorOf(t.state().turns.at(-1)), [
+    "Subscription sign-in failed: nope",
+  ]);
+  assert.deepEqual(t.prompted(), ["first"]);
+});
+
+test("a prompt refused again after signing in fails the turn instead of asking again", async () => {
+  const t = await withRunningTurn({
+    signedOut: "prompts",
+    signIn: () => Promise.resolve(), // stays signed out
+  });
+
+  await answerSignIn(t, "login");
+  await settle();
+
+  assert.deepEqual(signIns(t.calls), ["login"]);
+  assert.deepEqual(t.prompted(), ["first", "first"]);
+  assert.equal(t.state().turns.at(-1)?.state, TurnState.Error);
+});
+
+test("an agent with no sign-in to offer fails the turn without asking", async () => {
+  const t = await withRunningTurn({ signedOut: "prompts", signInMethods: [] });
+
+  assert.equal(t.state().activeTurn, undefined);
+  assert.deepEqual(errorOf(t.state().turns.at(-1)), [
+    "Claude isn't signed in: sign in with its CLI.",
+  ]);
+});
+
+test("stopping the turn while it asks how to sign in signs nothing in", async () => {
+  const t = await withRunningTurn({ signedOut: "prompts" });
+
+  await cancelTurn(t);
+
+  assert.deepEqual(signIns(t.calls), []);
+  assert.deepEqual(t.prompted(), ["first"]);
+  assert.notEqual(t.state().turns.at(-1)?.state, TurnState.Error);
+});
+
+test("stopping the turn while signing in stops the sign-in", async () => {
+  const t = await withRunningTurn({
+    signedOut: "prompts",
+    signIn: signal =>
+      new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("aborted"))),
+      ),
+  });
+  await answerSignIn(t, "login");
+
+  await cancelTurn(t);
+
+  const [[, signal]] = t.calls
+    .filter(c => c.method === "signIn")
+    .map(c => c.args as [string, AbortSignal]);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(t.prompted(), ["first"]);
+  assert.notEqual(t.state().turns.at(-1)?.state, TurnState.Error);
+});
 
 test("an agent's form is asked in the running turn and answered with Chat's answers", async () => {
   const t = await withRunningTurn();

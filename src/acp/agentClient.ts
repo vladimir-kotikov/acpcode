@@ -6,6 +6,8 @@ import {
   RequestError,
   type AgentCapabilities,
   type AnyMessage,
+  type AuthMethod,
+  type AuthStatusResponse,
   type ClientContext,
   type ContentBlock,
   type CreateElicitationRequest,
@@ -264,6 +266,13 @@ export type ElicitationRequestEvent = {
   form: Form;
 };
 
+/** A way of signing in that the agent offers and this client can run. */
+export interface SignInMethod {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 export type SteeringResponse =
   | { outcome: "injected" }
   | { outcome: "startedNewTurn" }
@@ -370,7 +379,7 @@ export function describeError(err: unknown): string {
     const detail = data !== undefined ? ` ${JSON.stringify(data)}` : "";
     return `${err.message}${detail}`;
   }
-  return String(err);
+  return err instanceof Error ? err.message : String(err);
 }
 
 const isTextual = (mimeType: string | undefined): boolean =>
@@ -430,6 +439,10 @@ export class AgentClient implements Disposable {
   /** `_meta.jetbrains.air.capabilities` the bridge advertised back, e.g.
    *  `sessionIndex` once we've declared it. */
   private airCapabilities = new Set<string>();
+  /** The sign-ins the agent offers (ACP `authMethods`). */
+  private authMethods: AuthMethod[] = [];
+  /** How the bridge was started: a terminal sign-in reruns it. */
+  private launch?: { entryPoint: string; env: NodeJS.ProcessEnv };
 
   private readonly connectionStateEmitter = new Emitter<ConnectionState>();
   private readonly sessionUpdateEmitter = new Emitter<SessionUpdateEvent>();
@@ -485,6 +498,7 @@ export class AgentClient implements Disposable {
       throw err;
     }
     this.output.appendLine(`[acpcode] Bridge: ${entryPoint}`);
+    this.launch = { entryPoint, env };
     const child = spawn(process.execPath, [entryPoint], {
       cwd: this.cwd,
       env,
@@ -637,6 +651,8 @@ export class AgentClient implements Disposable {
         clientCapabilities: {
           // See `compactionAsToolCall`.
           session: { compaction: {} },
+          // We rerun the bridge with the method's args (see `signIn`).
+          auth: { terminal: true },
           ...(this.elicitation && { elicitation: { form: {} } }),
           _meta: {
             terminal_output_delta: true,
@@ -687,6 +703,7 @@ export class AgentClient implements Disposable {
           { air?: { capabilities?: string[] } } | undefined
       )?.air;
       this.airCapabilities = new Set(air?.capabilities);
+      this.authMethods = response.authMethods ?? [];
       this.connectionStateEmitter.fire({ state: "connected" });
     } catch (err) {
       this.connectionStateEmitter.fire({ state: "error", error: String(err) });
@@ -725,6 +742,85 @@ export class AgentClient implements Disposable {
     } finally {
       client.disconnectChild();
     }
+  }
+
+  /** The sign-ins `signIn` can run: not those that need a key or gateway
+   *  settings from the user. */
+  signInMethods(): SignInMethod[] {
+    return this.runnableAuthMethods().map(m => ({
+      id: m.id,
+      name: m.name,
+      ...(m.description && { description: m.description }),
+    }));
+  }
+
+  private runnableAuthMethods(): AuthMethod[] {
+    return this.authMethods.filter(
+      m => !m._meta?.["api-key"] && !m._meta?.gateway,
+    );
+  }
+
+  /** Runs one of `signInMethods`: a terminal one reruns the bridge with its
+   *  args (a zero exit is a sign-in), any other is the agent's own
+   *  `authenticate`. Both open the browser themselves. */
+  signIn(methodId: string, signal: AbortSignal): Promise<void> {
+    const method = this.runnableAuthMethods().find(m => m.id === methodId);
+    if (!method || !this.launch) {
+      return Promise.reject(new Error(`no sign-in method ${methodId}`));
+    }
+    if (!("type" in method) || method.type !== "terminal") {
+      return this.requireAgent()
+        .request(
+          methods.agent.authenticate,
+          { methodId },
+          { cancellationSignal: signal, stopWaitingOnCancel: true },
+        )
+        .then(() => undefined);
+    }
+    const { entryPoint, env } = this.launch;
+    return new Promise((resolve, reject) => {
+      // ponytail: no input, so a sign-in that asks for a pasted code (the
+      // browser didn't open, e.g. a remote host) waits until cancelled.
+      const child = spawn(
+        process.execPath,
+        [entryPoint, ...(method.args ?? [])],
+        {
+          cwd: this.cwd,
+          env: { ...env, ...method.env },
+          stdio: ["ignore", "pipe", "pipe"],
+          signal,
+        },
+      );
+      // Only the last line says why it failed.
+      let lastLine = "";
+      const collect = (chunk: Buffer) => {
+        const text = chunk.toString();
+        this.output.append(text);
+        lastLine = text.trim().split("\n").at(-1) || lastLine;
+      };
+      child.stdout.on("data", collect);
+      child.stderr.on("data", collect);
+      child.on("error", reject);
+      child.on("close", code =>
+        code === 0
+          ? resolve()
+          : reject(
+              new Error(
+                `${method.name} sign-in failed: ${lastLine || `exit ${code}`}`,
+              ),
+            ),
+      );
+    });
+  }
+
+  /** Who the agent is signed in as, for an agent that says. */
+  authStatus(): Promise<AuthStatusResponse | undefined> {
+    // A rejection, not a throw, should the connection be gone.
+    return Promise.resolve().then(() =>
+      this.agentCapabilities.auth?.status
+        ? this.requireAgent().request(methods.agent.auth.status, {})
+        : undefined,
+    );
   }
 
   /** Whether session/list rows carry the index metadata, and the
@@ -1243,6 +1339,7 @@ export class AgentClient implements Disposable {
       this.child = undefined;
     }
     this.agent = undefined;
+    this.authMethods = [];
     for (const { resolve } of this.pendingPermissions.values()) {
       resolve({ outcome: { outcome: "cancelled" } });
     }

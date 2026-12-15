@@ -1,7 +1,7 @@
 // node --test src/acp/agentClient.test.ts
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk/unstable";
 import assert from "node:assert/strict";
-import { type TestContext, test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import {
   AgentClient,
@@ -1438,4 +1438,64 @@ test("Codex's session requests carry no _meta: it reports no model calls", async
   const created = await client.newSession();
 
   assert.equal(created._meta?.asked, undefined);
+});
+test("sign-in runs a terminal method as the bridge rerun with its args, and others as `authenticate`", async t => {
+  const entryPoint = fakeAgent(
+    t,
+    (message, send) => {
+      if (message.method === "authenticate") {
+        send(
+          message.params.methodId === "browser"
+            ? { id: message.id, result: {} }
+            : ({
+                id: message.id,
+                error: { code: -32000, message: "wrong method" },
+              } as never),
+        );
+      }
+    },
+    {},
+    {
+      authMethods: [
+        { id: "cli", name: "CLI", type: "terminal", args: ["--cli", "login"] },
+        {
+          id: "broken",
+          name: "Broken",
+          type: "terminal",
+          args: ["--cli"],
+          env: { FAKE_EXIT: "3" },
+        },
+        { id: "browser", name: "Browser", description: "In the browser" },
+        { id: "key", name: "Key", _meta: { "api-key": { provider: "x" } } },
+        { id: "gw", name: "Gateway", _meta: { gateway: {} } },
+      ],
+    },
+  );
+  const logged: string[] = [];
+  const client = new AgentClient("/", {
+    append: (text: string) => logged.push(text),
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect({ name: "A", kind: "claude", env: {} }, entryPoint);
+
+  // Ones that need a key or gateway settings typed in aren't offered.
+  assert.deepEqual(
+    client.signInMethods().map(m => m.id),
+    ["cli", "broken", "browser"],
+  );
+  const signal = new AbortController().signal;
+  await client.signIn("cli", signal);
+  assert.deepEqual(logged, ['["--cli","login"]\n']);
+  await client.signIn("browser", signal);
+  await assert.rejects(client.signIn("broken", signal), {
+    message: 'Broken sign-in failed: ["--cli"]',
+  });
+  await assert.rejects(client.signIn("key", signal), /no sign-in method key/);
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(client.signIn("cli", aborted.signal), {
+    name: "AbortError",
+  });
 });

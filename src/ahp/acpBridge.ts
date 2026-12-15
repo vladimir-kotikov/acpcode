@@ -1,13 +1,15 @@
-import type {
-  AvailableCommand,
-  PermissionOption,
-  SessionConfigOption,
-  SessionInfo,
-  SessionUpdate,
-  ToolCallContent,
-  ToolCallUpdate,
-  ToolKind,
-  Usage,
+import {
+  RequestError,
+  type AvailableCommand,
+  type CreateElicitationResponse,
+  type PermissionOption,
+  type SessionConfigOption,
+  type SessionInfo,
+  type SessionUpdate,
+  type ToolCallContent,
+  type ToolCallUpdate,
+  type ToolKind,
+  type Usage,
 } from "@agentclientprotocol/sdk/unstable";
 import {
   ActionType,
@@ -164,6 +166,12 @@ interface Lane {
   summary?: ChatSummary;
 }
 
+/** A form asked in a turn: the agent's, or one of this host's own, which
+ *  `answer` takes instead of the agent. */
+type Input = ElicitationRequestEvent & {
+  answer?: (response: CreateElicitationResponse) => void;
+};
+
 /** One ACP session exposed as one AHP session with exactly one chat. */
 interface Binding extends Lane {
   readonly agent: AgentConfig;
@@ -214,6 +222,11 @@ interface Binding extends Lane {
   /** Settles once the ACP session is live on its connection (created, or its
    *  history loaded) — turns wait on it. */
   ready?: Promise<void>;
+  /** Makes the ACP session, which the agent refused until signed in: the
+   *  first turn signs in, then makes it. */
+  create?: () => Promise<void>;
+  /** Stops the sign-in the running turn waits on. */
+  signingIn?: AbortController;
   /** True while `session/load` is replaying history: user chunks then mark
    *  turn boundaries instead of being `prompt()`'s own echo. */
   replaying: boolean;
@@ -236,7 +249,7 @@ interface Binding extends Lane {
   /** Token totals per model of a turn's finished model calls so far. */
   modelTotals?: { turnId: string; byModel: Map<string, ModelTotals> };
   /** The running turn's unanswered forms, by input request id. */
-  inputs?: Map<string, ElicitationRequestEvent>;
+  inputs?: Map<string, Input>;
   /** The ACP session's config options, once it's created or loaded. */
   configOptions?: SessionConfigOption[];
   /** The ACP session's slash commands, once the agent has announced them. */
@@ -260,6 +273,10 @@ export function rowStatus(info: SessionInfo): SessionStatus {
           : SessionStatus.Idle;
   return air?.archived ? state | SessionStatus.IsArchived : state;
 }
+
+/** The agent refuses until the user signs in (ACP's `auth_required`). */
+const isAuthRequired = (err: unknown): boolean =>
+  err instanceof RequestError && err.code === RequestError.authRequired().code;
 
 /** The ACP session a listed one was forked from, if the session index knows:
  *  it only reads that from the head of the transcript. */
@@ -839,6 +856,9 @@ export class AcpAgentHost implements Disposable {
       .map(uri => fileURLToPath(uri));
     binding.additionalDirectories = rest;
     this.rememberDirectories(binding);
+    if (binding.create) {
+      return Promise.resolve(); // the session is made with them
+    }
     const resume = () =>
       this.connect(binding)
         .then(client =>
@@ -929,6 +949,9 @@ export class AcpAgentHost implements Disposable {
     binding: Binding,
     config: Record<string, unknown>,
   ): Promise<void> {
+    if (binding.create) {
+      return; // applied once signing in makes the session (see `create`)
+    }
     try {
       await this.whenReady(binding);
       for (const [key, value] of Object.entries(config)) {
@@ -1940,8 +1963,30 @@ export class AcpAgentHost implements Disposable {
   /** `ready`, or else the session loaded — resumed instead, without its
    *  history, while a turn runs: its replay would take that turn over. */
   private whenReady(binding: Binding): Promise<void> {
-    if (binding.ready || !binding.turnId) {
-      return binding.ready ?? this.ensureLoaded(binding);
+    const create = binding.create;
+    if (create && !binding.ready) {
+      const ready = create().then(
+        () => {
+          binding.create = undefined;
+        },
+        err => {
+          if (binding.ready === ready) {
+            binding.ready = undefined;
+          }
+          throw err;
+        },
+      );
+      binding.ready = ready;
+      return ready;
+    }
+    if (binding.ready) {
+      // A creation the agent refused until signed in settles all the same.
+      return binding.ready.then(() =>
+        binding.create ? this.whenReady(binding) : undefined,
+      );
+    }
+    if (!binding.turnId) {
+      return this.ensureLoaded(binding);
     }
     binding.ready = this.connect(binding)
       .then(client =>
@@ -2068,15 +2113,35 @@ export class AcpAgentHost implements Disposable {
       additional,
     );
     this.server.create(binding.chatUri, "chat", this.chatState(binding));
-    const ready = this.connect(binding)
-      .then(client => client.newSession(cwd, binding.additionalDirectories))
-      .then(response => {
-        this.bind(binding, response.sessionId);
-        this.rememberDirectories(binding);
-        if (response.configOptions) {
-          this.rememberOptions(binding, response.configOptions);
-        }
-      });
+    const open = () =>
+      this.connect(binding)
+        .then(client => client.newSession(cwd, binding.additionalDirectories))
+        .then(response => {
+          this.bind(binding, response.sessionId);
+          this.rememberDirectories(binding);
+          if (response.configOptions) {
+            this.rememberOptions(binding, response.configOptions);
+          }
+        });
+    const ready = open().catch(err => {
+      if (!isAuthRequired(err)) {
+        throw err;
+      }
+      // Ready all the same: its first turn signs in (see `signIn`).
+      if (binding.ready === ready) {
+        binding.ready = undefined;
+      }
+      // Config changes made meanwhile are in the session's state.
+      binding.create = () =>
+        open().then(() => {
+          binding.create = undefined;
+          void this.applyConfig(
+            binding,
+            (this.server.stateOf(binding.sessionUri) as SessionState).config
+              ?.values ?? {},
+          );
+        });
+    });
     binding.ready = ready;
     // The session's config schema can't change once it's published, so the
     // first session of an agent waits until its options are known.
@@ -2097,7 +2162,9 @@ export class AcpAgentHost implements Disposable {
             this.server.dispatch(binding.sessionUri, {
               type: ActionType.SessionReady,
             });
-            void this.applyConfig(binding, params.config ?? {});
+            if (!binding.create) {
+              void this.applyConfig(binding, params.config ?? {});
+            }
           },
           err =>
             this.server.dispatch(binding.sessionUri, {
@@ -2436,18 +2503,17 @@ export class AcpAgentHost implements Disposable {
             p.kind === ResponsePartKind.InputRequest &&
             p.request.id === action.requestId,
         );
-        this.pool
-          .get(binding.agent.name)
-          ?.resolveElicitation(
-            pending.requestId,
-            elicitationResponseOf(
-              pending.form,
-              action.response,
-              part?.kind === ResponsePartKind.InputRequest
-                ? part.request.answers
-                : action.answers,
-            ),
-          );
+        this.answerInput(
+          binding,
+          pending,
+          elicitationResponseOf(
+            pending.form,
+            action.response,
+            part?.kind === ResponsePartKind.InputRequest
+              ? part.request.answers
+              : action.answers,
+          ),
+        );
         return;
       }
       case ActionType.ChatToolCallConfirmed:
@@ -2504,20 +2570,35 @@ export class AcpAgentHost implements Disposable {
     try {
       // A cancelled prompt ends before the agent takes the next one.
       await previous?.settled;
-      await this.whenReady(binding);
-      await this.applyModelSelection(binding, message);
-      const client = await this.connect(binding);
-      if (binding.run !== run || binding.turnId !== run.turnId) {
-        return; // cancelled or truncated meanwhile
+      const send = () =>
+        this.whenReady(binding)
+          .then(() => this.applyModelSelection(binding, message))
+          .then(() => this.connect(binding))
+          .then(client => {
+            if (binding.run !== run || binding.turnId !== run.turnId) {
+              return undefined; // cancelled or truncated meanwhile
+            }
+            // Its row says when the agent is done (see `untilIdle`).
+            this.watchList(binding.agent, binding.cwd);
+            run.prompting = true;
+            return client
+              .prompt(binding.sessionId!, message.text, toAttachments(message))
+              .then(result => ({ client, ...result }));
+          });
+      const sent = await send().catch(err => {
+        if (!isAuthRequired(err)) {
+          throw err;
+        }
+        // Nothing reaches the refusing agent while the user signs in.
+        run.prompting = false;
+        return this.signIn(binding, run).then(signedIn =>
+          signedIn ? send() : undefined,
+        );
+      });
+      if (!sent) {
+        return;
       }
-      // Its row says when the agent is done (see `untilIdle`).
-      this.watchList(binding.agent, binding.cwd);
-      run.prompting = true;
-      const { stopReason, failureTitle, usage } = await client.prompt(
-        binding.sessionId!,
-        message.text,
-        toAttachments(message),
-      );
+      const { client, stopReason, failureTitle, usage } = sent;
       run.returned = true;
       // With background subagents running, the agent has answered: its row
       // runs on with them, and what it says once they're done is a turn of
@@ -2822,12 +2903,11 @@ export class AcpAgentHost implements Disposable {
       }
     }
     // Chat can't answer them now; the agent stops waiting.
-    for (const { requestId } of binding.inputs?.values() ?? []) {
-      this.pool
-        .get(binding.agent.name)
-        ?.resolveElicitation(requestId, { action: "cancel" });
+    for (const input of binding.inputs?.values() ?? []) {
+      this.answerInput(binding, input, { action: "cancel" });
     }
     binding.inputs?.clear();
+    binding.signingIn?.abort();
     if (binding.directoriesDirty) {
       binding.directoriesDirty = false;
       void this.applyDirectories(binding);
@@ -3741,11 +3821,121 @@ export class AcpAgentHost implements Disposable {
     this.askInput(binding, request);
   }
 
+  /** Asks in the running turn how to sign the agent in, then signs in: the
+   *  agent opens the browser. False if the turn ended meanwhile. */
+  private signIn(binding: Binding, run: Run): Promise<boolean> {
+    const name = binding.agent.name;
+    const live = () => binding.run === run && binding.turnId === run.turnId;
+    const notice = (content: string) =>
+      this.server.dispatch(binding.chatUri, {
+        type: ActionType.ChatResponsePart,
+        turnId: run.turnId,
+        part: { kind: ResponsePartKind.SystemNotification, content },
+      });
+    return this.connect(binding).then(client => {
+      if (!live()) {
+        return false; // e.g. cancelled while the refused request ran
+      }
+      const methods = client.signInMethods();
+      if (!methods.length) {
+        throw new Error(`${name} isn't signed in: sign in with its CLI.`);
+      }
+      return new Promise<CreateElicitationResponse>(answer =>
+        this.askInput(binding, {
+          requestId: "sign-in", // unused: `answer` takes the answer
+          sessionId: binding.sessionId ?? "",
+          form: {
+            message: `${name} isn't signed in.`,
+            questions: [
+              {
+                key: "method",
+                required: true,
+                property: {
+                  type: "string",
+                  title: "Sign in with",
+                  oneOf: methods.map(m => ({
+                    const: m.id,
+                    title: m.name,
+                    description: m.description,
+                  })),
+                },
+              },
+            ],
+          },
+          answer,
+        }),
+      ).then(response => {
+        const { method } =
+          response.action === "accept"
+            ? ((response.content as { method?: unknown } | null) ?? {})
+            : {};
+        if (!live()) {
+          return false;
+        }
+        if (typeof method !== "string") {
+          notice(`${name} isn't signed in, so your message wasn't sent.`);
+          this.endTurn(binding, ActionType.ChatTurnCancelled, run.turnId);
+          return false;
+        }
+        notice(`Finish signing in to ${name} in your browser.`);
+        const abort = new AbortController();
+        binding.signingIn = abort;
+        return client
+          .signIn(method, abort.signal)
+          .finally(() => {
+            if (binding.signingIn === abort) {
+              binding.signingIn = undefined;
+            }
+          })
+          .then(
+            () => client.authStatus().catch(() => undefined),
+            err => {
+              if (live()) {
+                throw err;
+              }
+              return null; // stopped with its turn
+            },
+          )
+          .then(status => {
+            if (status === null || !live()) {
+              return false;
+            }
+            const account =
+              status?.accounts?.find(a => a.active) ?? status?.accounts?.[0];
+            const who = account && [
+              account.label,
+              account.email ?? account.name,
+            ];
+            notice(
+              who
+                ? `Signed in to ${name} (${who.filter(Boolean).join(", ")}).`
+                : `Signed in to ${name}.`,
+            );
+            return true;
+          });
+      });
+    });
+  }
+
+  private answerInput(
+    binding: Binding,
+    input: Input,
+    response: CreateElicitationResponse,
+  ): void {
+    if (input.answer) {
+      input.answer(response);
+    } else {
+      this.pool
+        .get(binding.agent.name)
+        ?.resolveElicitation(input.requestId, response);
+    }
+  }
+
   /** Asks a form in the binding's running turn. Each asking has its own id:
    *  Chat cancels the one it stops showing. */
   private askInput(
     binding: Binding,
-    request: ElicitationRequestEvent,
+    request: Input,
     answers?: Record<string, ChatInputAnswer>,
   ): void {
     binding.markdownPartId = undefined;
