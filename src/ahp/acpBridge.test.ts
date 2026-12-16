@@ -3188,21 +3188,56 @@ test("what the agent does after its prompt returned is a turn of its own, until 
   assert.equal(t.state().activeTurn?.message.text, "thanks");
 });
 
-test("a turn the agent started ends after a quiet spell while background subagents keep its row running", async () => {
+test("a prompt that leaves subagents running hands over to a turn that waits for them, through quiet spells, until they're done", async () => {
   const t = await withSubagent();
+  t.host.idleWaitMs = 20;
   t.endPrompt();
   await settle();
-  t.host.idleWaitMs = 20;
+  const waiting = t.state().activeTurn;
 
   t.replay("draft", {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Still waiting on it." },
   });
   t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
-  const started = t.state().activeTurn?.message.origin?.kind;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const afterQuietSpell = t.state().activeTurn?.id;
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  t.listChanged({ sessions: [indexedRow("draft", { state: "idle" })] });
 
   await waitFor(() => !t.state().activeTurn, 500);
-  assert.equal(started, "systemNotification");
+  assert.deepEqual(
+    [waiting?.message.text, waiting?.message.origin?.kind],
+    ["Waiting for background subagents.", "systemNotification"],
+  );
+  assert.equal(afterQuietSpell, waiting?.id);
+  assert.deepEqual(
+    t
+      .state()
+      .turns.at(-1)
+      ?.responseParts.map(p =>
+        p.kind === ResponsePartKind.Markdown ? p.content : p.kind,
+      ),
+    ["Still waiting on it."],
+  );
+});
+
+test("a message sent while a turn waits for subagents runs once the agent is quiet, as the agent takes prompts while they run", async () => {
+  const t = await withSubagent();
+  t.host.idleWaitMs = 20;
+  t.endPrompt();
+  await settle();
+  const waiting = t.state().activeTurn?.id;
+
+  t.pend(PendingMessageKind.Queued, "q1", "meanwhile");
+
+  await waitFor(() => t.state().activeTurn?.message.text === "meanwhile", 500);
+  assert.equal(t.state().turns.at(-1)?.id, waiting);
+  assert.deepEqual(t.prompted(), ["first", "meanwhile"]);
   assert.equal(t.subagentState()!.activeTurn?.message.text, "Look for X");
 });
 

@@ -516,6 +516,8 @@ const AGENT_WORK = new Set<SessionUpdate["sessionUpdate"]>([
 
 /** The message of a turn the agent started on its own. */
 const AGENT_TURN_TEXT = "The agent continued on its own.";
+/** The message of the turn that waits out a prompt's background subagents. */
+const SUBAGENTS_TURN_TEXT = "Waiting for background subagents.";
 
 /** VS Code-side attachments → the shape `AgentClient.prompt()` already
  *  knows how to turn into ACP content blocks. */
@@ -2671,6 +2673,14 @@ export class AcpAgentHost implements Disposable {
     }
     if (completed) {
       this.runPending(binding);
+      // Chat shows work in progress only in a running turn: one waits out
+      // the subagents it left running (see `startAgentTurn`).
+      if (
+        !binding.turnId &&
+        liveSubagents(binding).some(lane => this.inBackground(binding, lane))
+      ) {
+        this.startAgentTurn(binding, SUBAGENTS_TURN_TEXT);
+      }
     }
     this.idle(binding);
   }
@@ -2853,8 +2863,10 @@ export class AcpAgentHost implements Disposable {
         binding.idle = binding.idleTimer = undefined;
         resolve();
       };
-      // Rows may not come, e.g. for a list the bridge failed to watch.
-      binding.idleTimer = setTimeout(done, this.idleWaitMs);
+      // Rows may not come, e.g. for a list the bridge failed to watch. A
+      // turn waiting on subagents re-checks for as long as they run: that
+      // keeps no process alive.
+      binding.idleTimer = setTimeout(done, this.idleWaitMs).unref();
       binding.idle = done;
     });
   }
@@ -2982,13 +2994,14 @@ export class AcpAgentHost implements Disposable {
   }
 
   /** The agent is still at work in a turn it started: with background
-   *  subagents its row runs on regardless, so a quiet spell ends the turn. */
+   *  subagents its row runs on regardless, so the turn's end is checked
+   *  after a quiet spell (see `startAgentTurn`). */
   private stillWorking(binding: Binding): void {
     if (!binding.idle || !this.idleWaitMs || !liveSubagents(binding).length) {
       return;
     }
     clearTimeout(binding.idleTimer);
-    binding.idleTimer = setTimeout(binding.idle, this.idleWaitMs);
+    binding.idleTimer = setTimeout(binding.idle, this.idleWaitMs).unref();
   }
 
   /** The running turn of a subagent's chat, started if there's none. */
@@ -3149,10 +3162,15 @@ export class AcpAgentHost implements Disposable {
    *  running: once its prompt returned, e.g. answering a background
    *  subagent's result. It ends when the agent's row turns idle, or after
    *  `idleWaitMs` without any of its work and none of its calls running
-   *  or asking. None for a chat something else
+   *  or asking. Live subagents keep it running, as Chat shows them as work
+   *  in progress only then, unless a message is pending: the agent takes a
+   *  prompt while they run. None for a chat something else
    *  runs, which Chat only watches, nor while a prompt of ours is out: what
    *  comes then is a cancelled one's tail. */
-  private startAgentTurn(binding: Binding): string | undefined {
+  private startAgentTurn(
+    binding: Binding,
+    text = AGENT_TURN_TEXT,
+  ): string | undefined {
     const client = this.pool.get(binding.agent.name);
     if (
       binding.run ||
@@ -3171,17 +3189,21 @@ export class AcpAgentHost implements Disposable {
       turnId,
       startedAt: new Date().toISOString(),
       message: {
-        text: AGENT_TURN_TEXT,
+        text,
         origin: { kind: MessageKind.SystemNotification },
       },
     });
-    // Not while it asks the user something, or a call of it runs.
+    // Not while it asks the user something, a call of it runs, or, with
+    // no message waiting, a subagent does.
     const busy = () =>
       binding.turnId === turnId &&
       (!!binding.inputs?.size ||
         [...binding.toolCalls.values()].some(
           call => call.turnId === turnId && call.phase !== "done",
-        ));
+        ) ||
+        (!!liveSubagents(binding).length &&
+          !(this.server.stateOf(binding.chatUri) as ChatState | undefined)
+            ?.queuedMessages?.length));
     const done = (): Promise<void> =>
       this.untilIdle(binding, client, true).then(() =>
         this.idleWaitMs && busy() ? done() : undefined,
