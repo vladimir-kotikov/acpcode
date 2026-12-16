@@ -218,7 +218,7 @@ const messageDelta = (output_tokens: number) => ({
   usage: { output_tokens },
 });
 
-test("a model call ends at its message_delta, with the final output count", t => {
+test("a model call starts at its message_start and ends at its message_delta, with the final output count", t => {
   t.mock.timers.enable({ apis: ["Date"] });
   const track = claude.modelCalls!.tracker();
 
@@ -226,7 +226,7 @@ test("a model call ends at its message_delta, with the final output count", t =>
   t.mock.timers.tick(1500);
   const ended = track(rawEvent("s1", messageDelta(74)));
 
-  assert.equal(started, undefined);
+  assert.deepEqual(started, { sessionId: "s1" });
   assert.deepEqual(ended, {
     sessionId: "s1",
     call: {
@@ -245,15 +245,23 @@ test("model calls are tracked per session, and a subagent's are left out", () =>
 
   track(rawEvent("s1", messageStart("msg_1")));
   track(rawEvent("s2", messageStart("msg_2")));
-  track(rawEvent("s1", messageStart("msg_sub"), "toolu_1"));
+  const subagentStarted = track(
+    rawEvent("s1", messageStart("msg_sub"), "toolu_1"),
+  );
   const subagent = track(rawEvent("s1", messageDelta(5), "toolu_1"));
   const s2 = track(rawEvent("s2", messageDelta(20)));
   const s1 = track(rawEvent("s1", messageDelta(10)));
   const unstarted = track(rawEvent("s1", messageDelta(30)));
 
+  assert.equal(subagentStarted, undefined);
   assert.equal(subagent, undefined);
   assert.deepEqual(
-    [s1?.call.id, s1?.call.outputTokens, s2?.call.id, s2?.call.outputTokens],
+    [
+      s1?.call?.id,
+      s1?.call?.outputTokens,
+      s2?.call?.id,
+      s2?.call?.outputTokens,
+    ],
     ["msg_1", 10, "msg_2", 20],
   );
   assert.equal(unstarted, undefined);

@@ -6,6 +6,8 @@ import type { Attachment } from "../shared/sessionViewProtocol.ts";
 import {
   AgentClient,
   type ElicitationRequestEvent,
+  heldBy,
+  isInvalidCursor,
   normalizeToolCallOutput,
   type SteeringResponse,
 } from "./agentClient.ts";
@@ -205,7 +207,7 @@ test("each subagent's session folds into its root's, its launch the call that ru
       offered.push(text ?? "");
       return;
     }
-    const { parentToolCallId, subagent } = toolMetaOf(update);
+    const { parentToolCallId, subagent, unfinished } = toolMetaOf(update);
     seen.push({
       sessionId,
       kind: update.sessionUpdate,
@@ -215,6 +217,7 @@ test("each subagent's session folds into its root's, its launch the call that ru
         status: update.status,
       }),
       ...(subagent && { task: subagent.prompt }),
+      ...(unfinished && { unfinished }),
       ...(text && { text }),
     });
   });
@@ -267,7 +270,13 @@ test("each subagent's session folds into its root's, its launch the call that ru
       parent: "c1",
       status: "completed",
     },
-    { sessionId: "s1", kind: "tool_call_update", id: "c1", status: "failed" },
+    {
+      sessionId: "s1",
+      kind: "tool_call_update",
+      id: "c1",
+      status: "failed",
+      unfinished: "cancelled",
+    },
   ]);
   assert.deepEqual(lists, [{ sessions: [], removed: [] }]);
   assert.deepEqual(asked, [
@@ -1346,7 +1355,11 @@ test("a kind's model calls ride on its session requests' _meta and come out as e
   );
   const calls: unknown[] = [];
   client.onModelCall(({ sessionId, call }) =>
-    calls.push({ sessionId, ...call, durationMs: typeof call.durationMs }),
+    calls.push(
+      call
+        ? { sessionId, ...call, durationMs: typeof call.durationMs }
+        : { sessionId },
+    ),
   );
 
   const created = await client.newSession();
@@ -1356,6 +1369,7 @@ test("a kind's model calls ride on its session requests' _meta and come out as e
     claudeCode: { emitRawSDKMessages: [{ type: "stream_event" }] },
   });
   assert.deepEqual(calls, [
+    { sessionId: "s1" },
     {
       sessionId: "s1",
       id: "msg_1",
@@ -1498,4 +1512,104 @@ test("sign-in runs a terminal method as the bridge rerun with its args, and othe
   await assert.rejects(client.signIn("cli", aborted.signal), {
     name: "AbortError",
   });
+});
+
+test("a session is read from where the last read left off, without its cursor announcements", async t => {
+  const entryPoint = fakeAgent(
+    t,
+    (message, send) => {
+      if (message.method !== "_session/read") {
+        return;
+      }
+      const { sessionId, replayFrom } = message.params as {
+        sessionId: string;
+        replayFrom: { cursorId?: string };
+      };
+      const refuse = (reason: string) =>
+        send({
+          id: message.id,
+          error: { code: -32600, message: reason, data: { reason } },
+        });
+      if (sessionId === "held") {
+        return refuse("thread_active_writer");
+      }
+      if (replayFrom.cursorId === "stale") {
+        return refuse("invalid_cursor");
+      }
+      const update = (update: object) =>
+        send({ method: "session/update", params: { sessionId: "s1", update } });
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "since" },
+      });
+      update({ sessionUpdate: "cursor_update", cursorId: "read:v1:2" });
+      // Echoes what it was asked for, for the test to see.
+      send({
+        id: message.id,
+        result: { cursorId: "read:v1:2", asked: message.params },
+      });
+    },
+    {},
+    { _meta: { sessionRead: { supported: true } } },
+  );
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    entryPoint,
+  );
+  const seen: string[] = [];
+  client.onSessionUpdate(({ update }) => seen.push(update.sessionUpdate));
+
+  const read = await client.readSession("s1", "/w", "read:v1:1");
+  const fromStart = await client.readSession("s1", "/w");
+  const stale = await client.readSession("s1", "/w", "stale").catch(e => e);
+  const held = await client.readSession("held", "/w").catch(e => e);
+
+  assert.equal(client.canReadSessions(), true);
+  assert.deepEqual((fromStart as { asked?: unknown }).asked, {
+    sessionId: "s1",
+    cwd: "/w",
+    replayFrom: { type: "start" },
+  });
+  assert.equal(isInvalidCursor(stale), true);
+  assert.equal(heldBy(stale), undefined);
+  assert.equal(heldBy(held), "another Claude Code process");
+  assert.equal(isInvalidCursor(held), false);
+  assert.deepEqual(read, {
+    cursorId: "read:v1:2",
+    asked: {
+      sessionId: "s1",
+      cwd: "/w",
+      replayFrom: { type: "cursor", cursorId: "read:v1:1" },
+    },
+  });
+  assert.deepEqual(seen, ["agent_message_chunk", "agent_message_chunk"]);
+});
+
+test("an agent that doesn't offer session reads says so", async t => {
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    fakeAgent(t, () => undefined),
+  );
+
+  assert.equal(client.canReadSessions(), false);
 });

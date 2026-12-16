@@ -146,6 +146,29 @@ const SUBAGENT_WORK = new Set([
 const subagentCall = (sessionId: string) =>
   sessionId.replace(/:generation:\d+$/, "");
 
+/** An announcement of a session cursor: we only use `readSession`'s, which
+ *  its answer carries. */
+const isCursorUpdate = (message: AnyMessage): boolean =>
+  "method" in message &&
+  message.method === methods.client.session.update &&
+  (message.params as { update?: { sessionUpdate?: unknown } } | undefined)
+    ?.update?.sessionUpdate === "cursor_update";
+
+/** Why a read from a cursor failed: the history changed under it. */
+export const isInvalidCursor = (err: unknown): boolean =>
+  err instanceof RequestError &&
+  (err.data as { reason?: unknown } | undefined)?.reason === "invalid_cursor";
+
+/** What runs a session the agent refused to write to another process: its
+ *  writer guard's `thread_active_writer`. */
+export function heldBy(err: unknown): string | undefined {
+  return err instanceof RequestError &&
+    (err.data as { reason?: unknown } | undefined)?.reason ===
+      "thread_active_writer"
+    ? "another Claude Code process"
+    : undefined;
+}
+
 /** claude-agent-acp runs each subagent in a session of its own (AIR's
  *  `nativeSubagentSessions`), which we fold back into its root session
  *  before the SDK, which doesn't know AIR's draft, reads it: its launch,
@@ -218,13 +241,18 @@ function foldSubagent(
   if (update.sessionUpdate === "subagent_state_update" && spawned) {
     // Ended for good: AIR's draft sends no more of it.
     subagents.delete(spawned);
+    const { state } = update;
     return folded({
-      update: under({
-        sessionUpdate: "tool_call_update",
-        toolCallId: subagentCall(spawned),
-        // ponytail: a cancelled or lost subagent shows as failed.
-        status: update.state === "completed" ? "completed" : "failed",
-      }),
+      update: under(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: subagentCall(spawned),
+          status: state === "completed" ? "completed" : "failed",
+        },
+        state === "cancelled" || state === "disconnected"
+          ? { unfinished: state }
+          : {},
+      ),
     });
   }
   if (rootSessionId === sessionId) {
@@ -439,6 +467,8 @@ export class AgentClient implements Disposable {
   /** `_meta.jetbrains.air.capabilities` the bridge advertised back, e.g.
    *  `sessionIndex` once we've declared it. */
   private airCapabilities = new Set<string>();
+  /** The agent offers `_session/read` (see `readSession`). */
+  private sessionReads = false;
   /** The sign-ins the agent offers (ACP `authMethods`). */
   private authMethods: AuthMethod[] = [];
   /** How the bridge was started: a terminal sign-in reruns it. */
@@ -465,7 +495,7 @@ export class AgentClient implements Disposable {
   /** Only with `elicitation` on; see the constructor. */
   readonly onElicitationRequest = this.elicitationRequestEmitter.event;
   private readonly modelCallEmitter = new Emitter<ModelCallEvent>();
-  /** The main agent's finished model calls, for an agent whose kind reports
+  /** The main agent's model calls, for an agent whose kind reports
    *  them (see `AgentKind.modelCalls`). */
   readonly onModelCall = this.modelCallEmitter.event;
 
@@ -533,7 +563,7 @@ export class AgentClient implements Disposable {
         new TransformStream<AnyMessage, AnyMessage>({
           transform: (message, out) => {
             const folded = foldSubagent(message, this.subagents);
-            if (folded) {
+            if (folded && !isCursorUpdate(folded)) {
               out.enqueue(folded);
             }
           },
@@ -649,8 +679,9 @@ export class AgentClient implements Disposable {
         // silently drops connection/retry status (e.g. "Retrying Claude,
         // attempt 2 of 10") instead of sending it as a session_info_update.
         clientCapabilities: {
-          // See `compactionAsToolCall`.
-          session: { compaction: {} },
+          // See `compactionAsToolCall`. `cursors` gets `readSession` its
+          // cursor; their `cursor_update`s are dropped (see `connect`).
+          session: { compaction: {}, cursors: {} },
           // We rerun the bridge with the method's args (see `signIn`).
           auth: { terminal: true },
           ...(this.elicitation && { elicitation: { form: {} } }),
@@ -669,12 +700,16 @@ export class AgentClient implements Disposable {
                 // backgroundSubagents: a prompt returns at the agent's answer
                 // while its background subagents run on, instead of after
                 // them; their work comes after it.
+                // sessionWriterGuard: a load, resume or prompt of a session
+                // another Claude process holds is refused (see `heldBy`),
+                // rather than making a second writer of its transcript.
                 capabilities: [
                   "sessionFailure",
                   "sessionIndex",
                   "loadReplayEnd",
                   "nativeSubagentSessions",
                   "backgroundSubagents",
+                  "sessionWriterGuard",
                 ],
               },
             },
@@ -703,6 +738,9 @@ export class AgentClient implements Disposable {
           { air?: { capabilities?: string[] } } | undefined
       )?.air;
       this.airCapabilities = new Set(air?.capabilities);
+      this.sessionReads =
+        (response._meta?.sessionRead as { supported?: unknown } | undefined)
+          ?.supported === true;
       this.authMethods = response.authMethods ?? [];
       this.connectionStateEmitter.fire({ state: "connected" });
     } catch (err) {
@@ -1030,6 +1068,29 @@ export class AgentClient implements Disposable {
         ...this.directories(additionalDirectories),
       },
     );
+  }
+
+  canReadSessions(): boolean {
+    return this.sessionReads;
+  }
+
+  /** Replays a session's history without loading it, as `loadSession` would:
+   *  for one another process runs, which a load would make a second writer
+   *  of. From `cursor`, a read replays only what was added since the read
+   *  that answered it. Fails with `isInvalidCursor` once the history changed
+   *  other than by additions (a rewind, a compaction). */
+  async readSession(
+    sessionId: SessionId,
+    cwd?: string,
+    cursor?: string,
+  ): Promise<{ cursorId?: string }> {
+    return this.requireAgent().request<{ cursorId?: string }>("_session/read", {
+      sessionId,
+      cwd: cwd ?? this.cwd,
+      replayFrom: cursor
+        ? { type: "cursor", cursorId: cursor }
+        : { type: "start" },
+    });
   }
 
   /** Forks a session: resumes its history under a *new* session id instead of

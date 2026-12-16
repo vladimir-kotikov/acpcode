@@ -130,9 +130,9 @@ type SdkStreamMessage = {
 };
 
 /** Reads the main agent's model calls off Claude's raw stream events: a
- *  call's `message_start` names it and its input, its `message_delta` brings
- *  the final output count. Only `message_delta` has that count: the raw
- *  `assistant` messages carry `message_start`'s. */
+ *  call's `message_start` starts it, naming it and its input, its
+ *  `message_delta` brings the final output count. Only `message_delta` has
+ *  that count: the raw `assistant` messages carry `message_start`'s. */
 // ponytail: every streamed token comes as its own raw notification, the
 // bridge's filter can't pick event types; a `message_delta`-only filter
 // would cut that traffic.
@@ -167,6 +167,7 @@ function modelCallTracker() {
           cachedTokens: cached,
           startedAt: Date.now(),
         });
+        return { sessionId };
       }
       return undefined;
     }

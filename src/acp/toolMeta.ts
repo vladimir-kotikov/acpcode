@@ -18,6 +18,9 @@ export interface ToolMeta {
   /** The call is a subagent's last: it hands its `report` back to the call
    *  that runs it. The report may come in a later update. */
   handback?: { report?: string };
+  /** The call's subagent ended unfinished: it was stopped, or its session
+   *  ended while it ran. */
+  unfinished?: "cancelled" | "disconnected";
   /** The subagent call whose subagent made this call, or wrote this text
    *  (on a message or thought chunk). */
   parentToolCallId?: string;
@@ -45,6 +48,10 @@ export const toolMetaOf = (call: Pick<ToolCallUpdate, "_meta">): ToolMeta => {
         ? { report: text(handback.report) }
         : undefined,
     parentToolCallId: text(meta?.parentToolCallId),
+    unfinished:
+      meta?.unfinished === "cancelled" || meta?.unfinished === "disconnected"
+        ? meta.unfinished
+        : undefined,
   };
 };
 

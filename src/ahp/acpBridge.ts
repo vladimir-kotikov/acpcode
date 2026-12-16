@@ -55,6 +55,8 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   describeError,
+  heldBy,
+  isInvalidCursor,
   type AgentClient,
   type ElicitationRequestEvent,
   type SessionListChanges,
@@ -134,6 +136,9 @@ interface Run {
   turnId: string;
   /** A steering message the agent took, still to get its turn. */
   steered?: PendingMessage;
+  /** The agent started a model call since it took `steered`: the first to
+   *  answer it (see `promoteSteered`). */
+  steeredCall?: boolean;
   /** Settles when the agent has answered the prompt. */
   settled: Promise<void>;
   /** The prompt is sent: until then, what the agent sends belongs to the
@@ -200,6 +205,13 @@ interface Binding extends Lane {
   /** What else runs the session, e.g. "a terminal": Chat only watches it
    *  then. Settled when Chat opens the chat. */
   owner?: string;
+  /** Where the last read of a session its owner runs left off, and the next
+   *  read while the owner runs it (see `readOwned`). */
+  readCursor?: string;
+  followTimer?: ReturnType<typeof setTimeout>;
+  /** A prompt the agent refused as the owner held the session: reading the
+   *  history again drops it, so it's shown again once the owner is idle. */
+  refused?: { text: string; notice: string };
   /** Its history is loading; `stale` asks for another load once it's done,
    *  `forgetLater` for `unsubscribed` then. */
   loading?: boolean;
@@ -273,6 +285,10 @@ export function rowStatus(info: SessionInfo): SessionStatus {
           : SessionStatus.Idle;
   return air?.archived ? state | SessionStatus.IsArchived : state;
 }
+
+/** Why Chat can't send to a chat something else runs. */
+const ownedNotice = (owner: string): string =>
+  `This session is running in ${owner}. Continue it there, or stop it and open this chat again.`;
 
 /** The agent refuses until the user signs in (ACP's `auth_required`). */
 const isAuthRequired = (err: unknown): boolean =>
@@ -397,6 +413,12 @@ function withTimeout<T>(
     }),
   ]).finally(() => clearTimeout(timer));
 }
+
+/** Why a subagent that ended unfinished did (see `ToolMeta.unfinished`). */
+const UNFINISHED_SUBAGENT = {
+  cancelled: "Stopped before it finished",
+  disconnected: "Interrupted: its session ended while it ran",
+} as const;
 
 /** A failed tool call's own error: its text content, else its raw output's
  *  text — capped. */
@@ -646,6 +668,8 @@ export class AcpAgentHost implements Disposable {
   loadTimeoutMs = 60_000;
   /** How long `untilIdle` waits at most. */
   idleWaitMs = 3_000;
+  /** How often a chat follows its session while its owner runs a turn. */
+  followMs = 1_500;
   /** Listings run to restore the sessions Chat resubscribes to, by agent. */
   private readonly restoring = new Map<string, Promise<void>>();
   private readonly unrestorable = new Set<string>();
@@ -921,7 +945,7 @@ export class AcpAgentHost implements Disposable {
         action.type === ActionType.ChatTruncated ||
         action.type === ActionType.SessionConfigChanged)
     ) {
-      return `This session is running in ${binding.owner}. Continue it there, or stop it and open this chat again.`;
+      return ownedNotice(binding.owner);
     }
     if (
       binding &&
@@ -1000,8 +1024,11 @@ export class AcpAgentHost implements Disposable {
       });
       client.onModelCall(({ sessionId, call }) => {
         const target = this.byAcpSession.get(`${agentName}\0${sessionId}`);
-        if (target) {
+        if (target && call) {
           this.onModelCall(target, sessionId, call);
+        } else if (target?.run?.steered) {
+          target.run.steeredCall = true;
+          this.promoteSteered(target, target.run);
         }
       });
       client.onSessionListChanges(changes =>
@@ -1760,12 +1787,8 @@ export class AcpAgentHost implements Disposable {
       if (!this.server.has(binding.chatUri)) {
         binding.owner = owner;
         this.server.create(binding.chatUri, "chat", this.chatState(binding));
-        if (owner && this.server.has(binding.sessionUri)) {
-          this.server.dispatch(binding.sessionUri, {
-            type: ActionType.SessionChatUpdated,
-            chat: binding.chatUri,
-            changes: { interactivity: ChatInteractivity.ReadOnly },
-          });
+        if (owner) {
+          this.watch(binding, owner);
         }
       }
     }
@@ -1785,6 +1808,18 @@ export class AcpAgentHost implements Disposable {
       await loaded;
     }
   };
+
+  /** Chat only watches a chat `owner` runs (see `readOwned`). */
+  private watch(binding: Binding, owner: string): void {
+    binding.owner = owner;
+    if (this.server.has(binding.sessionUri)) {
+      this.server.dispatch(binding.sessionUri, {
+        type: ActionType.SessionChatUpdated,
+        chat: binding.chatUri,
+        changes: { interactivity: ChatInteractivity.ReadOnly },
+      });
+    }
+  }
 
   /** What else runs a chat's ACP session, per `AgentKind.sessionOwner`. */
   private ownerOf(binding: Binding): Promise<string | undefined> {
@@ -1822,6 +1857,9 @@ export class AcpAgentHost implements Disposable {
       binding.forgetLater = true;
       return;
     }
+    clearTimeout(binding.followTimer);
+    binding.readCursor = binding.refused = undefined;
+    this.endTurn(binding, ActionType.ChatTurnComplete);
     this.server.delete(binding.chatUri);
     this.dropSubagents(binding);
     binding.owner = undefined;
@@ -1887,8 +1925,9 @@ export class AcpAgentHost implements Disposable {
     }
   }
 
-  /** A chat something else runs follows it: its history loads again as the
-   *  session's row changes, e.g. as a turn there ends. */
+  /** A chat something else runs follows it: its history is read again as
+   *  the session's row changes, e.g. as a turn there ends, and every
+   *  `followMs` while one runs there (see `readOwned`). */
   private refreshWatched(binding: Binding): void {
     if (!binding.owner || !this.server.has(binding.chatUri)) {
       return;
@@ -2026,9 +2065,15 @@ export class AcpAgentHost implements Disposable {
       return binding.ready;
     }
     binding.loading = true;
+    let reading = false;
     binding.ready = (async () => {
       await binding.closing;
       const client = await this.connect(binding);
+      if (binding.owner && client.canReadSessions()) {
+        reading = true;
+        await this.readOwned(binding, client);
+        return;
+      }
       const shown = this.server.stateOf(binding.chatUri) as
         ChatState | undefined;
       if (!binding.run && (shown?.turns.length || shown?.activeTurn)) {
@@ -2040,6 +2085,7 @@ export class AcpAgentHost implements Disposable {
         });
       }
       binding.replaying = true;
+      let held: string | undefined;
       try {
         // ponytail: loading a session the webview frontend also has open on
         // this connection replays its history into that view a second time
@@ -2056,18 +2102,30 @@ export class AcpAgentHost implements Disposable {
           ),
           this.loadTimeoutMs,
           "the agent didn't load the session",
-        );
+        ).catch(err => {
+          // Held by a process `ownerOf` doesn't know of.
+          held = heldBy(err);
+          if (!held || !client.canReadSessions()) {
+            throw err;
+          }
+        });
         if (response?.configOptions) {
           this.rememberOptions(binding, response.configOptions);
         }
       } finally {
         this.endReplay(binding); // however the load did
       }
+      if (held) {
+        this.watch(binding, held);
+        reading = true;
+        await this.readOwned(binding, client);
+        return;
+      }
       // Chat queues what's sent while the history replays.
       this.runPending(binding);
     })()
       .catch(err => {
-        if (binding.owner) {
+        if (binding.owner && !reading) {
           // Its owner keeps it: a background job's isn't loaded again. The
           // history has replayed all the same.
           this.output.appendLine(
@@ -2083,6 +2141,71 @@ export class AcpAgentHost implements Disposable {
       })
       .finally(() => this.loadSettled(binding));
     return binding.ready;
+  }
+
+  /** Replays the history of a session something else runs, as a load would
+   *  but without making a second writer of it, and follows it: from the last
+   *  read's cursor, a read adds what was added since. The last turn stays
+   *  open while the owner's row runs, as it then goes on. */
+  private async readOwned(
+    binding: Binding,
+    client: AgentClient,
+  ): Promise<void> {
+    clearTimeout(binding.followTimer);
+    const read = (cursor?: string) => {
+      if (!cursor) {
+        // From the start: what's shown is read again.
+        this.endTurn(binding, ActionType.ChatTurnComplete);
+        const shown = this.server.stateOf(binding.chatUri) as
+          ChatState | undefined;
+        if (shown?.turns.length) {
+          this.server.dispatch(binding.chatUri, {
+            type: ActionType.ChatTruncated,
+          });
+        }
+      }
+      return withTimeout(
+        client.readSession(binding.sessionId!, binding.cwd, cursor),
+        this.loadTimeoutMs,
+        "the agent didn't read the session",
+      );
+    };
+    const running = () =>
+      ((binding.listedStatus ?? SessionStatus.Idle) &
+        ~SessionStatus.IsArchived) ===
+      SessionStatus.InProgress;
+    let following = false;
+    binding.replaying = true;
+    try {
+      const { cursorId } = await read(binding.readCursor).catch(err => {
+        if (!binding.readCursor || !isInvalidCursor(err)) {
+          throw err;
+        }
+        return read(); // rewound or compacted there
+      });
+      binding.readCursor = cursorId;
+      following = !!cursorId && running();
+    } catch (err) {
+      following = running(); // tried again shortly, as the turn there goes on
+      throw err;
+    } finally {
+      this.flushReplayedUserMessage(binding);
+      binding.replaying = false;
+      if (!following) {
+        this.endTurn(binding, ActionType.ChatTurnComplete);
+        if (binding.refused) {
+          this.startTurn(binding, binding.refused.text);
+          this.failTurn(binding, binding.turnId!, binding.refused.notice);
+          binding.refused = undefined;
+        }
+      }
+      if (following) {
+        binding.followTimer = setTimeout(
+          () => this.refreshWatched(binding),
+          this.followMs,
+        );
+      }
+    }
   }
 
   private createSession = (params: CreateSessionParams): Promise<null> => {
@@ -2580,6 +2703,9 @@ export class AcpAgentHost implements Disposable {
             if (binding.run !== run || binding.turnId !== run.turnId) {
               return undefined; // cancelled or truncated meanwhile
             }
+            if (binding.owner) {
+              throw new Error(ownedNotice(binding.owner)); // found loading it
+            }
             // Its row says when the agent is done (see `untilIdle`).
             this.watchList(binding.agent, binding.cwd);
             run.prompting = true;
@@ -2612,6 +2738,10 @@ export class AcpAgentHost implements Disposable {
       ) {
         await this.untilIdle(binding, client);
       }
+      // A steering message the agent took is answered by now.
+      if (!failureTitle && stopReason !== "cancelled") {
+        this.promoteSteered(binding, run, true);
+      }
       // A steered run's prompt usage covers all its turns. Its last turn
       // takes it only with that turn's own totals (VS Code counts those), or
       // when the agent reports no model calls: else VS Code would add all
@@ -2630,7 +2760,6 @@ export class AcpAgentHost implements Disposable {
       } else if (stopReason === "cancelled") {
         this.endTurn(binding, ActionType.ChatTurnCancelled, run.turnId);
       } else {
-        this.promoteSteered(binding, run, true);
         const notices = [
           stopNotice(stopReason),
           // Chat shows the forms as skipped.
@@ -2656,7 +2785,19 @@ export class AcpAgentHost implements Disposable {
         }
       }
     } catch (err) {
-      this.failTurn(binding, run.turnId, describeError(err));
+      const held = heldBy(err);
+      this.failTurn(
+        binding,
+        run.turnId,
+        held ? ownedNotice(held) : describeError(err),
+      );
+      if (held) {
+        binding.refused = { text: message.text, notice: ownedNotice(held) };
+        // The agent let go of the session: the next change of its row reads
+        // it (see `refreshWatched`).
+        this.watch(binding, held);
+        binding.ready = undefined;
+      }
     } finally {
       if (binding.run === run) {
         binding.run = undefined;
@@ -2780,13 +2921,18 @@ export class AcpAgentHost implements Disposable {
    *  the rest of the prompt answers a turn of the message, as with Chat's
    *  own hosts. That waits for the turn's tool calls (`force` aside, at the
    *  prompt's end): ending a turn cancels its unfinished ones. Not for its
-   *  subagents, which run on in the background. */
+   *  subagents, which run on in the background. An agent that reports its
+   *  model calls reads the message at the next one, and what it says until
+   *  then still answers the turn: that waits for the call too. */
+  // ponytail: Claude holds a message steered while a permission or form is
+  // open until its turn's last call, so that one's turn starts early.
   private promoteSteered(binding: Binding, run: Run, force = false): void {
     const steered = run.steered;
     if (
       !steered ||
       binding.run !== run ||
       binding.turnId !== run.turnId ||
+      (!force && !run.steeredCall && !!KINDS[binding.agent.kind].modelCalls) ||
       (!force &&
         [...binding.toolCalls].some(
           ([id, call]) =>
@@ -2799,6 +2945,7 @@ export class AcpAgentHost implements Disposable {
     }
     this.toBackground(binding, run.turnId);
     run.steered = undefined;
+    run.steeredCall = undefined;
     // The agent still waits on the turn's open forms, which Chat stops
     // asking once the turn ends: asked again in the next, drafts and all.
     const parts =
@@ -3667,15 +3814,16 @@ export class AcpAgentHost implements Disposable {
     const tracking = lane.toolCalls.get(update.toolCallId);
     const spawned = binding.subagents?.get(update.toolCallId);
     const ended = update.status === "completed" || update.status === "failed";
+    // A subagent that didn't finish: its chat's turn is cancelled, not failed.
+    const unfinished = spawned && toolMetaOf(update).unfinished;
+    const subagentEnd = unfinished
+      ? ActionType.ChatTurnCancelled
+      : ActionType.ChatTurnComplete;
+    const failed = update.status === "failed" && !unfinished;
     if (tracking?.phase === "done" && spawned?.turnId && ended) {
       // Its card is over (in the background, or its chat ran on, e.g. after
       // a truncation): only its chat shows the end.
-      this.endBackground(
-        binding,
-        spawned,
-        ActionType.ChatTurnComplete,
-        update.status === "failed",
-      );
+      this.endBackground(binding, spawned, subagentEnd, failed);
       this.idle(binding);
       return;
     }
@@ -3689,12 +3837,7 @@ export class AcpAgentHost implements Disposable {
         this.toolContent(lane, tracking, update.content) ?? tracking.content;
       // Its subagent is done: Chat links the card to the subagent's chat.
       if (spawned) {
-        this.endSubagentTurn(
-          binding,
-          spawned,
-          ActionType.ChatTurnComplete,
-          update.status === "failed",
-        );
+        this.endSubagentTurn(binding, spawned, subagentEnd, failed);
       }
       this.server.dispatch(lane.chatUri, {
         type: ActionType.ChatToolCallComplete,
@@ -3711,7 +3854,10 @@ export class AcpAgentHost implements Disposable {
           ...(update.status === "failed"
             ? {
                 error: {
-                  message: failureText(tracking, update) ?? tracking.title,
+                  message:
+                    (unfinished
+                      ? UNFINISHED_SUBAGENT[unfinished]
+                      : failureText(tracking, update)) ?? tracking.title,
                 },
               }
             : {}),
@@ -3974,6 +4120,9 @@ export class AcpAgentHost implements Disposable {
   }
 
   dispose(): void {
+    for (const binding of this.bindings.values()) {
+      clearTimeout(binding.followTimer);
+    }
     this.server.dispose();
   }
 }

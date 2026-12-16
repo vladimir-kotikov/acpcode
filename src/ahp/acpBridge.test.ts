@@ -77,6 +77,9 @@ function setup(
       { id: "console", name: "Console" },
     ],
     knownOptions = false,
+    held,
+    beforeRead,
+    canRead = true,
   }: {
     indexed?: boolean;
     /** The agent's env: a fake `claude` and its config dir. */
@@ -101,6 +104,13 @@ function setup(
     signInMethods?: { id: string; name: string }[];
     /** Whether the agent's options are cached from an earlier session. */
     knownOptions?: boolean;
+    /** What the agent's writer guard refuses: another process holds the
+     *  session. */
+    held?: "load" | "prompt";
+    /** Runs before a read of a session's history replays it. */
+    beforeRead?: () => Promise<void>;
+    /** Whether the agent offers `_session/read`. */
+    canRead?: boolean;
   } = {},
 ) {
   const theAgent = {
@@ -119,6 +129,30 @@ function setup(
   }) => void)[] = [];
   const replay = (sessionId: string, update: SessionUpdate) =>
     updateListeners.forEach(l => l({ sessionId, update }));
+  /** What a load or read of `s1` replays: its stored history, which another process
+   *  may add to. A cursor is how much of it a read replayed. */
+  const history: SessionUpdate[] = [
+    {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "hello" },
+    },
+    {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hi" },
+      messageId: "m1",
+    },
+  ];
+  /** Rewound or compacted elsewhere: no cursor continues the history. */
+  const rewrite = (updates: SessionUpdate[]) => {
+    history.splice(0, history.length, ...updates);
+    cursorsValid = false;
+  };
+  let cursorsValid = true;
+  const heldError = () =>
+    new RequestError(-32600, "in use", {
+      reason: "thread_active_writer",
+      held: { entrypoint: "cli" },
+    });
   const permissionListeners: ((request: {
     sessionId: string;
     requestId: string;
@@ -149,6 +183,9 @@ function setup(
   /** The agent finishing a model call of a session's main agent. */
   const finishModelCall = (sessionId: string, call: ModelCall) =>
     modelCallListeners.forEach(l => l({ sessionId, call }));
+  /** The agent starting a model call of a session's main agent. */
+  const startModelCall = (sessionId: string) =>
+    modelCallListeners.forEach(l => l({ sessionId }));
   const disposable = { dispose: () => undefined };
   const client = {
     onModelCall: (l: (typeof modelCallListeners)[number]) => {
@@ -183,20 +220,28 @@ function setup(
     },
     loadSession: (sessionId: string) => {
       calls.push({ method: "loadSession", args: [sessionId] });
+      if (held === "load") {
+        return Promise.reject(heldError());
+      }
       if (failedLoads-- > 0) {
         return Promise.reject(new Error("load failed"));
       }
-      replay(sessionId, {
-        sessionUpdate: "user_message_chunk",
-        content: { type: "text", text: "hello" },
-      });
-      replay(sessionId, {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "hi" },
-        messageId: "m1",
-      });
+      history.forEach(update => replay(sessionId, update));
       duringLoad?.();
       return afterReplay?.() ?? Promise.resolve(undefined);
+    },
+    canReadSessions: () => canRead,
+    readSession: async (sessionId: string, _cwd: string, cursor?: string) => {
+      calls.push({ method: "readSession", args: [sessionId, cursor] });
+      await beforeRead?.();
+      if (cursor && !cursorsValid) {
+        cursorsValid = true;
+        throw new RequestError(-32602, "invalid", { reason: "invalid_cursor" });
+      }
+      history
+        .slice(cursor ? Number(cursor) : 0)
+        .forEach(update => replay(sessionId, update));
+      return { cursorId: String(history.length) };
     },
     forkSession: (...args: unknown[]) => {
       calls.push({ method: "forkSession", args });
@@ -223,6 +268,9 @@ function setup(
     // Turns run until the test ends them with `endPrompt`.
     prompt: (...args: unknown[]) => {
       calls.push({ method: "prompt", args });
+      if (held === "prompt") {
+        return Promise.reject(heldError());
+      }
       return signedOut === "prompts"
         ? Promise.reject(RequestError.authRequired())
         : new Promise(resolve => prompts.push(resolve));
@@ -327,6 +375,9 @@ function setup(
     askForm,
     endPrompt,
     finishModelCall,
+    startModelCall,
+    history,
+    rewrite,
   };
 }
 
@@ -1213,6 +1264,7 @@ test("a steering message the agent takes completes the turn and answers a new on
 
   t.pend(PendingMessageKind.Steering, "s1", "also this");
   await settle();
+  t.startModelCall("draft");
   t.replay("draft", {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "on it" },
@@ -1237,6 +1289,44 @@ test("a steering message the agent takes completes the turn and answers a new on
     undefined,
   );
   assert.equal(t.state().activeTurn, undefined);
+});
+
+test("what the agent says after taking a steering message still answers its turn, until its next model call", async () => {
+  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  await settle();
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "Done with the first." },
+  });
+  const turnBeforeCall = t.state().activeTurn?.id;
+  t.startModelCall("draft");
+  t.replay("draft", {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "On it." },
+  });
+
+  const markdown = (turn?: { responseParts: readonly ResponsePart[] }) =>
+    turn?.responseParts.map(p =>
+      p.kind === ResponsePartKind.Markdown ? p.content : p.kind,
+    );
+  assert.equal(turnBeforeCall, "t1");
+  assert.deepEqual(markdown(t.state().turns[0]), ["Done with the first."]);
+  assert.equal(t.state().activeTurn?.message.text, "also this");
+  assert.deepEqual(markdown(t.state().activeTurn), ["On it."]);
+});
+
+test("an agent that reports no model calls starts a steering message's turn once it takes it", async () => {
+  const t = await withRunningTurn({
+    agentKind: "codex",
+    steering: { outcome: "injected" },
+  });
+
+  t.pend(PendingMessageKind.Steering, "s1", "also this");
+  await settle();
+
+  assert.equal(t.state().activeTurn?.message.text, "also this");
 });
 
 test("a steering message an agent can't take runs as the next turn", async () => {
@@ -1310,6 +1400,7 @@ test("a second steering message is sent once the agent took the first", async ()
     toolCallId: "tc1",
     status: "completed",
   });
+  t.startModelCall("draft");
   await settle();
   t.endPrompt();
   await settle();
@@ -1348,6 +1439,7 @@ test("a steering message taken during a tool call waits for it to finish", async
     toolCallId: "tc1",
     status: "completed",
   });
+  t.startModelCall("draft");
 
   assert.equal(turnWhileAsking, "t1");
   const [first] = t.state().turns;
@@ -1430,7 +1522,10 @@ test("a steering message replaced before its turn starts is sent once that turn 
     toolCallId: "tc1",
     status: "completed",
   });
+  // The first call starts "also this", by then sent; the next, "and that".
+  t.startModelCall("draft");
   await settle();
+  t.startModelCall("draft");
 
   assert.equal(steeredWhileWaiting, 1);
   assert.deepEqual(
@@ -1702,6 +1797,7 @@ const promptUsage = {
 test("a steered turn counts only its own model calls", async () => {
   const t = await withSteeredTurn();
 
+  t.startModelCall("draft");
   t.finishModelCall("draft", modelCall("msg_2", 25));
   t.endPrompt("end_turn", promptUsage);
   await settle();
@@ -2515,7 +2611,12 @@ test("a turn with Codex's question answered, or one that's cancelled, doesn't sa
 });
 
 test("a form open when a steering message completes its turn is asked again in the next, with its drafts", async () => {
-  const t = await withRunningTurn({ steering: { outcome: "injected" } });
+  // Claude reads the message only at its next model call, once the form's
+  // answered.
+  const t = await withRunningTurn({
+    agentKind: "codex",
+    steering: { outcome: "injected" },
+  });
   t.askForm(form("elicit-1"));
   const inputOf = () =>
     t
@@ -2880,6 +2981,66 @@ test("a subagent's tool calls run in its own chat, which its call's card shows",
     [["r1", ToolCallStatus.Completed]],
   );
   assert.equal(t.subagentState()!.activeTurn, undefined);
+});
+
+test("a subagent stopped before it finished cancels its chat's turn, and its card says so", async () => {
+  const t = await withSubagent();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "failed",
+    _meta: { acpcode: { unfinished: "cancelled" } },
+  });
+
+  const [card] = t.toolCallsOf(t.state().activeTurn!);
+  assert.deepEqual(card.status === ToolCallStatus.Completed && card.error, {
+    message: "Stopped before it finished",
+  });
+  assert.deepEqual(
+    t.subagentState()!.turns.map(turn => turn.state),
+    [TurnState.Cancelled],
+  );
+  assert.equal(t.catalogEntry()?.status, SessionStatus.Idle);
+});
+
+test("a subagent whose session ended while it ran cancels its chat's turn, and its card says so", async () => {
+  const t = await withSubagent();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "failed",
+    _meta: { acpcode: { unfinished: "disconnected" } },
+  });
+
+  const [card] = t.toolCallsOf(t.state().activeTurn!);
+  assert.deepEqual(card.status === ToolCallStatus.Completed && card.error, {
+    message: "Interrupted: its session ended while it ran",
+  });
+  assert.deepEqual(
+    t.subagentState()!.turns.map(turn => turn.state),
+    [TurnState.Cancelled],
+  );
+});
+
+test("a background subagent stopped before it finished cancels its chat's turn and leaves the background", async () => {
+  const t = await withSubagent();
+  t.endPrompt();
+  await settle();
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "failed",
+    _meta: { acpcode: { unfinished: "cancelled" } },
+  });
+
+  assert.deepEqual(
+    t.subagentState()!.turns.map(turn => turn.state),
+    [TurnState.Cancelled],
+  );
+  assert.deepEqual(t.state().backgroundWork, []);
 });
 
 test("a subagent's text goes to its chat, and leaves the agent's own unbroken", async () => {
@@ -3264,7 +3425,7 @@ test("a late report of a call whose turn is over starts no turn", async () => {
   assert.equal(t.state().turns.length, 1);
 });
 
-test("a steering message the agent takes while its subagent runs starts its turn at once", async () => {
+test("a steering message the agent takes while its subagent runs starts its turn at its next model call", async () => {
   const t = await withRunningTurn({ steering: { outcome: "injected" } });
   t.replay("draft", {
     sessionUpdate: "tool_call",
@@ -3277,6 +3438,7 @@ test("a steering message the agent takes while its subagent runs starts its turn
 
   t.pend(PendingMessageKind.Steering, "s1", "also this");
   await settle();
+  t.startModelCall("draft");
 
   assert.equal(t.state().activeTurn?.message.text, "also this");
   assert.deepEqual(
@@ -3873,13 +4035,9 @@ test("a load retried after one timed out replays the history once", async () => 
 test("a chat whose session runs in a background job opens read-only with its history", async ctx => {
   const claude = fakeClaude(ctx);
   claude.running("s1");
-  const { host, hooks, listChanged, clientAction } = setup(
+  const { host, hooks, listChanged, clientAction, calls } = setup(
     {},
-    {
-      claudeEnv: claude.env,
-      afterReplay: () =>
-        Promise.reject(new Error("That session is running in the background")),
-    },
+    { claudeEnv: claude.env },
   );
   listChanged({ sessions: [row("s1")] });
 
@@ -3898,40 +4056,248 @@ test("a chat whose session runs in a background job opens read-only with its his
     ["hello"],
   );
   assert.match(rejection ?? "", /running in background job s1/);
+  // Read, not loaded: a load would make a second writer of its transcript.
+  assert.deepEqual(reads(calls), [["s1", undefined]]);
+  assert.equal(loads(calls), 0);
 });
 
-test("a watched chat follows its session, and opens as Chat's own once its owner is gone", async ctx => {
+const reads = (calls: { method: string; args: unknown[] }[]) =>
+  calls.filter(c => c.method === "readSession").map(c => c.args);
+const loads = (calls: { method: string; args: unknown[] }[]) =>
+  calls.filter(c => c.method === "loadSession").length;
+const turnTexts = (host: AcpAgentHost) =>
+  (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text);
+
+test("a watched chat follows its session, reading only what was added, and opens as Chat's own once its owner is gone", async ctx => {
   const claude = fakeClaude(ctx);
   const gone = claude.running("s1", "interactive");
-  const { host, hooks, listChanged, calls } = setup(
-    {},
-    { claudeEnv: claude.env },
-  );
-  host.server.isSubscribed = () => true;
-  listChanged({ sessions: [row("s1")] });
-  await hooks.materialize(CHAT);
+  const t = setup({}, { claudeEnv: claude.env });
+  t.host.server.isSubscribed = () => true;
+  t.listChanged({ sessions: [row("s1")] });
+  await t.hooks.materialize(CHAT);
 
   // A turn there ends, and the session's row says so.
-  listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
-  await waitFor(
-    () => calls.filter(c => c.method === "loadSession").length === 2,
+  t.history.push(
+    {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "next" },
+    },
+    {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "ok" },
+      messageId: "m2",
+    },
   );
-  assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
-    ["hello"],
-  );
+  t.listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
+  await waitFor(() => reads(t.calls).length === 2);
+  await settle();
+  const followed = turnTexts(t.host);
   gone();
-  hooks.unsubscribed?.(CHAT);
-  await hooks.materialize(CHAT);
+  t.hooks.unsubscribed?.(CHAT);
+  await t.hooks.materialize(CHAT);
 
+  assert.deepEqual(reads(t.calls), [
+    ["s1", undefined],
+    ["s1", "2"],
+  ]);
+  assert.deepEqual(followed, ["hello", "next"]);
   assert.equal(
-    (host.server.stateOf(CHAT) as ChatState).interactivity,
+    (t.host.server.stateOf(CHAT) as ChatState).interactivity,
     undefined,
   );
+  assert.equal(loads(t.calls), 1);
+  assert.deepEqual(turnTexts(t.host), ["hello", "next"]);
+});
+
+test("a turn running in a watched chat's session stays open, followed until its row stops running", async ctx => {
+  const claude = fakeClaude(ctx);
+  claude.running("s1");
+  const t = setup({}, { claudeEnv: claude.env });
+  t.host.server.isSubscribed = () => true;
+  t.host.followMs = 5;
+  t.listChanged({ sessions: [indexedRow("s1", { state: "running" })] });
+  await t.hooks.materialize(CHAT);
+  const state = () => t.host.server.stateOf(CHAT) as ChatState;
+  const open = state().activeTurn?.message.text;
+
+  t.history.push({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "and more" },
+    messageId: "m2",
+  });
+  await waitFor(() => state().activeTurn?.responseParts.length === 2);
+  t.listChanged({ sessions: [indexedRow("s1", { state: "idle" })] });
+  await waitFor(() => !state().activeTurn);
+  const readsWhenIdle = reads(t.calls).length;
+  // Several follow periods: none reads again.
+  await new Promise(resolve => setTimeout(resolve, 30));
+
+  assert.equal(open, "hello");
   assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
-    ["hello"],
+    state().turns.map(turn =>
+      turn.responseParts.map(p =>
+        p.kind === ResponsePartKind.Markdown ? p.content : p.kind,
+      ),
+    ),
+    [["hi", "and more"]],
   );
+  assert.equal(reads(t.calls).length, readsWhenIdle);
+  assert.equal(loads(t.calls), 0);
+});
+
+test("a watched chat whose follow read fails reads again while its turn there runs", async ctx => {
+  const claude = fakeClaude(ctx);
+  claude.running("s1");
+  let fail = false;
+  const t = setup(
+    {},
+    {
+      claudeEnv: claude.env,
+      beforeRead: () =>
+        fail
+          ? ((fail = false), Promise.reject(new Error("read failed")))
+          : Promise.resolve(),
+    },
+  );
+  t.host.server.isSubscribed = () => true;
+  t.host.followMs = 5;
+  t.listChanged({ sessions: [indexedRow("s1", { state: "running" })] });
+  await t.hooks.materialize(CHAT);
+  const state = () => t.host.server.stateOf(CHAT) as ChatState;
+
+  fail = true;
+  t.history.push({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "and more" },
+    messageId: "m2",
+  });
+  await waitFor(() => state().activeTurn?.responseParts.length === 2);
+  t.listChanged({ sessions: [indexedRow("s1", { state: "idle" })] });
+  await waitFor(() => !state().activeTurn);
+
+  assert.equal(fail, false);
+  assert.deepEqual(turnTexts(t.host), ["hello"]);
+});
+
+test("a watched chat whose session was rewritten there reads it all again", async ctx => {
+  const claude = fakeClaude(ctx);
+  claude.running("s1");
+  const t = setup({}, { claudeEnv: claude.env });
+  t.host.server.isSubscribed = () => true;
+  t.listChanged({ sessions: [row("s1")] });
+  await t.hooks.materialize(CHAT);
+
+  t.rewrite([
+    {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "compacted" },
+    },
+  ]);
+  t.listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
+  await waitFor(() => reads(t.calls).length === 3);
+  await settle();
+
+  assert.deepEqual(reads(t.calls), [
+    ["s1", undefined],
+    ["s1", "2"],
+    ["s1", undefined],
+  ]);
+  assert.deepEqual(turnTexts(t.host), ["compacted"]);
+});
+
+test("a session the agent won't load, as another process runs it, opens watched and is read instead", async () => {
+  const t = setup({}, { held: "load" });
+  t.listChanged({ sessions: [row("s1")] });
+
+  await t.hooks.materialize(CHAT);
+  const rejection = t.clientAction(CHAT, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t1",
+    startedAt: new Date().toISOString(),
+    message: { text: "hi" },
+  } as StateAction);
+
+  assert.deepEqual(reads(t.calls), [["s1", undefined]]);
+  assert.deepEqual(turnTexts(t.host), ["hello"]);
+  assert.match(rejection ?? "", /running in another Claude Code process/);
+  assert.equal(
+    (t.host.server.stateOf(SESSION) as SessionState).chats.find(
+      c => c.resource === CHAT,
+    )?.interactivity,
+    ChatInteractivity.ReadOnly,
+  );
+});
+
+test("a prompt the agent refuses, as another process runs its session, fails saying so, and the chat then only watches", async () => {
+  const t = await withRunningTurn({ held: "prompt" });
+  await settle();
+
+  const failed = t.state().turns.at(-1);
+  const rejection = t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t2",
+    startedAt: new Date().toISOString(),
+    message: { text: "again" },
+  } as StateAction);
+  const interactivity = (
+    t.host.server.stateOf(t.draft) as SessionState
+  ).chats.find(c => c.resource === t.chat)?.interactivity;
+  t.host.server.isSubscribed = () => true;
+  t.listChanged({ sessions: [{ ...row("draft"), updatedAt: "later" }] });
+  await waitFor(() => reads(t.calls).length === 1);
+  await settle();
+  const [, refused] = t.state().turns;
+
+  assert.equal(failed?.state, TurnState.Error);
+  assert.match(
+    JSON.stringify(failed?.responseParts),
+    /running in another Claude Code process/,
+  );
+  assert.match(rejection ?? "", /running in another Claude Code process/);
+  assert.equal(interactivity, ChatInteractivity.ReadOnly);
+  // Its session's next change is read, never loaded...
+  assert.deepEqual(reads(t.calls), [["draft", undefined]]);
+  assert.equal(loads(t.calls), 0);
+  // ...and the refused prompt stays, after the history read again.
+  assert.deepEqual(
+    t.state().turns.map(turn => [turn.message.text, turn.state]),
+    [
+      ["hello", TurnState.Complete],
+      ["first", TurnState.Error],
+    ],
+  );
+  assert.match(
+    JSON.stringify(refused?.responseParts),
+    /running in another Claude Code process/,
+  );
+});
+
+test("a chat whose session runs in a background job is loaded instead by an agent that can't read sessions, and keeps its history when the load fails", async ctx => {
+  const claude = fakeClaude(ctx);
+  claude.running("s1");
+  const t = setup(
+    {},
+    {
+      claudeEnv: claude.env,
+      canRead: false,
+      afterReplay: () => Promise.reject(new Error("in use")),
+    },
+  );
+  t.listChanged({ sessions: [row("s1")] });
+
+  await t.hooks.materialize(CHAT);
+
+  assert.equal(loads(t.calls), 1);
+  assert.equal(reads(t.calls).length, 0);
+  assert.deepEqual(turnTexts(t.host), ["hello"]);
+});
+
+test("a session another process runs fails to open on an agent that can't read sessions", async () => {
+  const t = setup({}, { held: "load", canRead: false });
+  t.listChanged({ sessions: [row("s1")] });
+
+  await assert.rejects(t.hooks.materialize(CHAT), /in use/);
+  assert.equal(reads(t.calls).length, 0);
 });
 
 test("a watched chat subscribed to with its session at once keeps its history", async ctx => {
@@ -3948,59 +4314,54 @@ test("a watched chat subscribed to with its session at once keeps its history", 
   );
 });
 
-test("a watched chat's session changing while it loads loads it once more after", async ctx => {
+test("a watched chat's session changing while it's read is read once more after", async ctx => {
   const claude = fakeClaude(ctx);
   claude.running("s1");
   let finish: (() => void) | undefined;
-  const { host, hooks, listChanged, calls } = setup(
+  const t = setup(
     {},
     {
       claudeEnv: claude.env,
-      afterReplay: () =>
+      beforeRead: () =>
         finish
-          ? Promise.resolve(undefined)
-          : new Promise<undefined>(resolve => {
-              finish = () => resolve(undefined);
-            }),
+          ? Promise.resolve()
+          : new Promise<void>(resolve => (finish = resolve)),
     },
   );
-  host.server.isSubscribed = () => true;
-  listChanged({ sessions: [row("s1")] });
-  const loading = hooks.materialize(CHAT);
+  t.host.server.isSubscribed = () => true;
+  t.listChanged({ sessions: [row("s1")] });
+  const reading = t.hooks.materialize(CHAT);
   await waitFor(() => !!finish);
-  const loads = () => calls.filter(c => c.method === "loadSession").length;
 
-  listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
-  listChanged({ sessions: [{ ...row("s1"), updatedAt: "later still" }] });
-  const whileLoading = loads();
+  t.listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
+  t.listChanged({ sessions: [{ ...row("s1"), updatedAt: "later still" }] });
+  const whileReading = reads(t.calls).length;
   finish!();
-  await loading;
-  await waitFor(() => loads() === 2);
+  await reading;
+  await waitFor(() => reads(t.calls).length === 2);
   await settle();
 
-  assert.equal(whileLoading, 1);
-  assert.equal(loads(), 2);
-  assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
-    ["hello"],
-  );
+  assert.equal(whileReading, 1);
+  assert.deepEqual(reads(t.calls), [
+    ["s1", undefined],
+    ["s1", "2"],
+  ]);
+  assert.deepEqual(turnTexts(t.host), ["hello"]);
 });
 
-test("a watched chat nobody shows any more is forgotten, not loaded again", async ctx => {
+test("a watched chat nobody shows any more is forgotten, not read again", async ctx => {
   const claude = fakeClaude(ctx);
   claude.running("s1");
-  const { host, hooks, listChanged, calls } = setup(
-    {},
-    { claudeEnv: claude.env },
-  );
-  listChanged({ sessions: [row("s1")] });
-  await hooks.materialize(CHAT);
+  const t = setup({}, { claudeEnv: claude.env });
+  t.listChanged({ sessions: [row("s1")] });
+  await t.hooks.materialize(CHAT);
 
-  listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
+  t.listChanged({ sessions: [{ ...row("s1"), updatedAt: "later" }] });
   await settle();
 
-  assert.equal(calls.filter(c => c.method === "loadSession").length, 1);
-  assert.equal(host.server.has(CHAT), false);
+  assert.equal(reads(t.calls).length, 1);
+  assert.equal(loads(t.calls), 0);
+  assert.equal(t.host.server.has(CHAT), false);
 });
 
 test("a deleted session's row arriving while the agent deletes it doesn't bring it back", async () => {

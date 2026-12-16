@@ -18,7 +18,9 @@ export interface ModelCall {
   outputTokens: number;
   durationMs: number;
 }
-export type ModelCallEvent = { sessionId: string; call: ModelCall };
+/** A model call of a session's main agent: as it starts, with no `call`, and
+ *  as it finishes. */
+export type ModelCallEvent = { sessionId: string; call?: ModelCall };
 
 /** What sets one kind of agent apart. Everything about an agent that isn't
  *  ACP lives in its kind, so code serving every agent never asks which one it
@@ -59,7 +61,8 @@ export interface AgentKind {
   /** Removes what the agent keeps running for a deleted or archived session;
    *  answers what to log. */
   removeJob?: (env: NodeJS.ProcessEnv, sessionId: string) => Promise<string>;
-  /** The main agent's model calls as they finish, for live token stats.
+  /** The main agent's model calls as they start and finish, for live token
+   *  stats and to tell what a steering message is answered by.
    *  `sessionMeta` goes into every session request's `_meta` to ask the
    *  bridge for the notifications `method` names; `tracker()` makes one
    *  connection's reader of them. */

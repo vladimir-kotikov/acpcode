@@ -14,6 +14,7 @@ export interface RpcMessage {
   method?: string;
   params?: any;
   result?: any;
+  error?: { code: number; message: string; data?: unknown };
 }
 
 export function fakeAgent(
