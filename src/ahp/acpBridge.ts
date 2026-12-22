@@ -304,6 +304,24 @@ const directoryUris = (binding: Binding): string[] =>
     dir => pathToFileURL(dir).href,
   );
 
+/** Whether either directory is inside the other. A workspace folder can
+ *  contain a session's cwd, or be nested inside that cwd. */
+const directoriesIntersect = (left: string, right: string): boolean => {
+  const isWithin = (parent: string, child: string): boolean => {
+    const relative = path.relative(parent, child);
+    return (
+      relative === "" ||
+      (relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative))
+    );
+  };
+  return (
+    isWithin(path.resolve(left), path.resolve(right)) ||
+    isWithin(path.resolve(right), path.resolve(left))
+  );
+};
+
 /** `command` without a leading `cd` into `cwd`, which Claude starts most of
  *  its commands with. Chat's terminal card shows nothing but the command, so
  *  this hides the `cd` there too, as VS Code's own Copilot host does. */
@@ -1143,6 +1161,16 @@ export class AcpAgentHost implements Disposable {
           const listed = new Map(
             lists
               .flat()
+              // Some ACP CLIs ignore the optional `cwd` on session/list.
+              // Enforce the workspace boundary here as well, so the AHP
+              // catalogue doesn't expose sessions from other directories.
+              .filter(
+                info =>
+                  !folders.length ||
+                  folders.some(folder =>
+                    directoriesIntersect(info.cwd, folder),
+                  ),
+              )
               .filter(i => !this.wasDeleted(agent, i.sessionId))
               .map(i => [i.sessionId, i]),
           );

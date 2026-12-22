@@ -78,6 +78,8 @@ const setup = (
     held,
     beforeRead,
     canRead = true,
+    filterByWorkspace = false,
+    folders = ["/w"],
   }: {
     indexed?: boolean;
     /** The agent's env: a fake `claude` and its config dir. */
@@ -109,6 +111,8 @@ const setup = (
     beforeRead?: () => Promise<void>;
     /** Whether the agent offers `_session/read`. */
     canRead?: boolean;
+    filterByWorkspace?: boolean;
+    folders?: string[];
   } = {},
 ) => {
   const theAgent = {
@@ -318,8 +322,8 @@ const setup = (
     { appendLine: (line: string) => logged.push(line) } as never,
     {
       agents: () => [theAgent],
-      folders: () => ["/w"],
-      filterByWorkspace: () => false,
+      folders: () => folders,
+      filterByWorkspace: () => filterByWorkspace,
       unloadAfterMs: () => 0,
       configCache: {
         load: () => (knownOptions ? { [theAgent.name]: [] } : {}),
@@ -612,6 +616,30 @@ type Listed = { resource: string; chats: SessionChatSummary[] };
 
 const listSessions = (hooks: AhpServerHooks) =>
   (hooks.handlers.listSessions as () => Promise<{ items: Listed[] }>)();
+
+test("workspace filtering keeps sessions intersecting any workspace folder", async () => {
+  const { hooks, listed } = setup(
+    {},
+    {
+      filterByWorkspace: true,
+      folders: ["/workspace/one", "/workspace/two"],
+    },
+  );
+  listed.push(
+    { ...row("nested-one"), cwd: "/workspace/one/project" },
+    { ...row("nested-two"), cwd: "/workspace/two" },
+    { ...row("contains-workspace"), cwd: "/workspace" },
+    { ...row("outside"), cwd: "/other/project" },
+  );
+
+  const { items } = await listSessions(hooks);
+
+  assert.deepEqual(items.map(item => item.resource).sort(), [
+    "ahp-session:/acp-claude/contains-workspace",
+    "ahp-session:/acp-claude/nested-one",
+    "ahp-session:/acp-claude/nested-two",
+  ]);
+});
 
 /** The chats of `session` as Chat's list last heard of them. */
 const lastCatalog = (
