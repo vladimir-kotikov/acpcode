@@ -1,7 +1,11 @@
 // An agent's form (ACP elicitation) in terms every agent shares. Each agent
 // kind makes one from ACP's request (`AgentKind.formOf`), so a frontend
 // asking it never needs to know which agent sent it.
-import type { ElicitationSchema } from "@agentclientprotocol/sdk/unstable";
+import type {
+  ElicitationPropertySchema,
+  ElicitationSchema,
+} from "@agentclientprotocol/sdk/unstable";
+import { isMatching, P } from "ts-pattern";
 
 /** A requested schema's property, any of ACP's kinds. */
 export interface Property {
@@ -67,15 +71,32 @@ export interface FormRequest {
   _meta?: Record<string, unknown> | null;
 }
 
+/** `property` without a multi-select's items of a kind ACP doesn't define
+ *  yet: their choices could be anything. */
+const knownItems = (property: ElicitationPropertySchema): Property => {
+  if (!("items" in property)) {
+    return property;
+  }
+  const { items, ...rest } = property;
+  return {
+    ...rest,
+    ...(isMatching(
+      P.union(
+        { enum: P.array(P.string) },
+        { anyOf: P.array({ const: P.string, title: P.string }) },
+      ),
+      items,
+    ) && { items }),
+  };
+};
+
 export const plainForm = (request: FormRequest): Form => {
   const { properties, required } = request.requestedSchema;
   return {
     message: request.message,
-    questions: Object.entries(
-      (properties ?? {}) as Record<string, Property>,
-    ).map(([key, property]) => ({
+    questions: Object.entries(properties ?? {}).map(([key, property]) => ({
       key,
-      property,
+      property: knownItems(property),
       required: required?.includes(key) ?? false,
     })),
   };

@@ -346,7 +346,6 @@ const setup = (
         onListChanges: (a: AgentConfig, c: SessionListChanges) => void;
       }
     ).onListChanges(theAgent, {
-      subscriptionId: "sub",
       sessions: [],
       removed: [],
       ...changes,
@@ -499,7 +498,7 @@ test("a fork branches at its turn's last agent message and isn't listed", async 
   const { host, hooks, calls, notified, listChanged } = setup();
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
 
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
@@ -522,7 +521,7 @@ test("a fork created with a title keeps it, here and in the agent's session list
   const { host, hooks, calls, listChanged } = setup();
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
 
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
@@ -533,7 +532,7 @@ test("a fork created with a title keeps it, here and in the agent's session list
   await waitFor(() => calls.some(c => c.method === "renameSession"));
 
   assert.equal(
-    (host.server.stateOf("ahp-chat:/fork") as ChatState).title,
+    host.server.chatState("ahp-chat:/fork")!.title,
     "Try the other approach",
   );
   assert.deepEqual(
@@ -548,7 +547,7 @@ test("a fork made here is its session's most recently modified chat", async () =
     sessions: [{ ...row("s1"), updatedAt: "2026-01-01T00:00:00.000Z" }],
   });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
 
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
@@ -556,7 +555,7 @@ test("a fork made here is its session's most recently modified chat", async () =
     source: { kind: ChatSourceKind.Fork, chat: CHAT, turnId: turn.id },
   });
 
-  const [primary, fork] = (host.server.stateOf(SESSION) as SessionState).chats;
+  const [primary, fork] = host.server.sessionState(SESSION)!.chats;
   assert.equal(fork.resource, "ahp-chat:/fork");
   assert.ok(fork.modifiedAt > primary.modifiedAt);
 });
@@ -565,7 +564,7 @@ test("archiving a fork archives its ACP session and its catalog entry", async ()
   const { host, hooks, calls, notified, listChanged, clientAction } = setup();
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -594,8 +593,7 @@ test("archiving a fork archives its ACP session and its catalog entry", async ()
   listChanged({ sessions: [row("fork-1")] });
   assert.equal(forkStatus(), SessionStatus.Idle);
   assert.equal(
-    (host.server.stateOf("ahp-chat:/fork") as ChatState).status &
-      SessionStatus.IsArchived,
+    host.server.chatState("ahp-chat:/fork")!.status & SessionStatus.IsArchived,
     0,
   );
 });
@@ -668,10 +666,7 @@ test("listed forks are chats of their earliest listed ancestor's session", async
   );
   // Opening a fork first still gives its session the primary chat's state.
   await hooks.materialize("ahp-chat:/acp-claude/f1");
-  const session = host.server.stateOf(SESSION) as {
-    defaultChat: string;
-    chats: unknown[];
-  };
+  const session = host.server.sessionState(SESSION)!;
   assert.equal(session.defaultChat, CHAT);
   assert.equal(session.chats.length, 3);
 });
@@ -687,10 +682,9 @@ test("a session's chats carry their listed activity time, so Chat opens the late
   await hooks.materialize(SESSION);
 
   assert.deepEqual(
-    (host.server.stateOf(SESSION) as SessionState).chats.map(c => [
-      c.resource,
-      c.modifiedAt,
-    ]),
+    host.server
+      .sessionState(SESSION)!
+      .chats.map(c => [c.resource, c.modifiedAt]),
     [
       [CHAT, "2026-01-01T00:00:00.000Z"],
       ["ahp-chat:/acp-claude/f1", "2026-02-01T00:00:00.000Z"],
@@ -739,7 +733,7 @@ test("a fork of an open fork listed later is a chat of the original session", as
   const { host, hooks, notified, listChanged } = setup();
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -834,7 +828,7 @@ test("a title the agent announces for a fork relabels only its chat", async () =
   const { host, hooks, notified, listChanged, replay } = setup();
   listChanged({ sessions: [row("s1", "Root")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -860,9 +854,7 @@ test("a session listed as running doesn't keep its chat running", async () => {
 
   await hooks.materialize(SESSION);
 
-  const { chats } = host.server.stateOf(SESSION) as {
-    chats: { status: SessionStatus }[];
-  };
+  const { chats } = host.server.sessionState(SESSION)!;
   assert.equal(chats[0].status, SessionStatus.Idle);
 });
 
@@ -891,7 +883,7 @@ test("deleting a session deletes its chats' ACP sessions, not an unsent draft", 
   const { host, hooks, calls, listChanged } = setup();
   listChanged({ sessions: [row("s1")] });
   await hooks.materialize(CHAT);
-  const [turn] = (host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = host.server.chatState(CHAT)!.turns;
   await (hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -925,7 +917,7 @@ test("deleting a session deletes its chats' ACP sessions, not an unsent draft", 
 const withFork = async (t: ReturnType<typeof setup>) => {
   t.listChanged({ sessions: [row("s1")] });
   await t.hooks.materialize(CHAT);
-  const [turn] = (t.host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = t.host.server.chatState(CHAT)!.turns;
   await (t.hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -968,7 +960,7 @@ test("a session deleted during its unanswered first turn is deleted on the agent
     channel: draft,
     provider: "acp-claude",
   });
-  const chat = (t.host.server.stateOf(draft) as SessionState).defaultChat!;
+  const chat = t.host.server.sessionState(draft)!.defaultChat!;
   t.clientAction(chat, {
     type: ActionType.ChatTurnStarted,
     turnId: "t1",
@@ -1027,7 +1019,7 @@ test("a plain approve or deny picks the one-time option, never an always one", a
     channel: draft,
     provider: "acp-claude",
   });
-  const chat = (t.host.server.stateOf(draft) as SessionState).defaultChat!;
+  const chat = t.host.server.sessionState(draft)!.defaultChat!;
   t.clientAction(chat, {
     type: ActionType.ChatTurnStarted,
     turnId: "t1",
@@ -1078,7 +1070,7 @@ const withRunningTurn = async (options: Parameters<typeof setup>[1] = {}) => {
     channel: draft,
     provider,
   });
-  const chat = (t.host.server.stateOf(draft) as SessionState).defaultChat!;
+  const chat = t.host.server.sessionState(draft)!.defaultChat!;
   t.clientAction(chat, {
     type: ActionType.ChatTurnStarted,
     turnId: "t1",
@@ -1093,7 +1085,7 @@ const withRunningTurn = async (options: Parameters<typeof setup>[1] = {}) => {
       id,
       message: { text },
     } as StateAction);
-  const state = () => t.host.server.stateOf(chat) as ChatState;
+  const state = () => t.host.server.chatState(chat)!;
   const prompted = () =>
     t.calls.filter(c => c.method === "prompt").map(c => c.args[1]);
   return { ...t, draft, chat, pend, state, prompted };
@@ -1625,7 +1617,7 @@ test("a turn in a chat whose history didn't load resumes the session instead", a
     t.calls.filter(c => c.method === "prompt").map(c => c.args[1]),
     ["still there?"],
   );
-  const chat = t.host.server.stateOf(CHAT) as ChatState;
+  const chat = t.host.server.chatState(CHAT)!;
   assert.equal(chat.activeTurn?.id, "t1");
   assert.deepEqual(chat.turns, []);
 });
@@ -1865,7 +1857,7 @@ test("the agent's context window usage fills the session's context gauge", async
     size: 200000,
   });
 
-  assert.deepEqual((t.host.server.stateOf(session) as SessionState)._meta, {
+  assert.deepEqual(t.host.server.sessionState(session)!._meta, {
     other: 1,
     "copilot.usageInfo": {
       currentTokens: 1500,
@@ -1901,7 +1893,7 @@ test("context window usage sent while a session loads shows once it opens", asyn
 
   await t.hooks.materialize(CHAT);
 
-  assert.deepEqual((t.host.server.stateOf(SESSION) as SessionState)._meta, {
+  assert.deepEqual(t.host.server.sessionState(SESSION)!._meta, {
     "copilot.usageInfo": {
       currentTokens: 900,
       tokenLimit: 1000,
@@ -1914,7 +1906,7 @@ test("only the primary chat's valid context window readings fill the gauge", asy
   const t = setup();
   t.listChanged({ sessions: [row("s1")] });
   await t.hooks.materialize(CHAT);
-  const [turn] = (t.host.server.stateOf(CHAT) as ChatState).turns;
+  const [turn] = t.host.server.chatState(CHAT)!.turns;
   await (t.hooks.handlers.createChat as (p: unknown) => Promise<null>)({
     channel: SESSION,
     chat: "ahp-chat:/fork",
@@ -1926,7 +1918,7 @@ test("only the primary chat's valid context window readings fill the gauge", asy
   t.replay("s1", { sessionUpdate: "usage_update", used: 200, size: 0 });
   t.replay("s1", { sessionUpdate: "usage_update", used: 1.5, size: 1000 });
 
-  assert.deepEqual((t.host.server.stateOf(SESSION) as SessionState)._meta, {
+  assert.deepEqual(t.host.server.sessionState(SESSION)!._meta, {
     "copilot.usageInfo": {
       currentTokens: 100,
       tokenLimit: 1000,
@@ -1960,7 +1952,7 @@ test("a simple attachment reaches the agent as its model representation", async 
     channel: draft,
     provider: "acp-claude",
   });
-  const chat = (t.host.server.stateOf(draft) as SessionState).defaultChat!;
+  const chat = t.host.server.sessionState(draft)!.defaultChat!;
 
   t.clientAction(chat, {
     type: ActionType.ChatTurnStarted,
@@ -1992,7 +1984,7 @@ test("an attached editor selection reaches the agent as its line span", async ()
     channel: draft,
     provider: "acp-claude",
   });
-  const chat = (t.host.server.stateOf(draft) as SessionState).defaultChat!;
+  const chat = t.host.server.sessionState(draft)!.defaultChat!;
   const selected = (start: number, end: number, endCharacter: number) => ({
     type: "resource",
     label: "a.ts",
@@ -2382,10 +2374,7 @@ test("a session the agent refuses until signed in is made by its first turn, onc
   });
 
   // Created all the same, so the turn can ask.
-  assert.equal(
-    (t.host.server.stateOf(t.draft) as SessionState).lifecycle,
-    "ready",
-  );
+  assert.equal(t.host.server.sessionState(t.draft)!.lifecycle, "ready");
   await answerSignIn(t, "login");
   await settle();
 
@@ -2456,7 +2445,7 @@ test("a session waiting to sign in is only made by its first turn, with the conf
     ["newSession"],
   );
   assert.equal(
-    (t.host.server.stateOf(draft) as SessionState).config?.values["acp.mode"],
+    t.host.server.sessionState(draft)!.config?.values["acp.mode"],
     "plan",
   );
 });
@@ -2713,8 +2702,7 @@ test("a form is declined when Chat declines it, and cancelled when the turn is s
 
 /** Stops a turn the agent started, which a test leaves asking. */
 const stopAgentTurn = (t: ReturnType<typeof setup>, chat: string) => {
-  const turn = (t.host.server.stateOf(chat) as ChatState | undefined)
-    ?.activeTurn;
+  const turn = t.host.server.chatState(chat)?.activeTurn;
   if (turn) {
     t.clientAction(chat, {
       type: ActionType.ChatTurnCancelled,
@@ -2731,14 +2719,14 @@ test("a form asked with no turn running is asked in a turn the agent started", a
     channel: "ahp-session:/acp-claude/draft",
     provider: "acp-claude",
   });
-  const chat = (
-    t.host.server.stateOf("ahp-session:/acp-claude/draft") as SessionState
-  ).defaultChat!;
+  const chat = t.host.server.sessionState(
+    "ahp-session:/acp-claude/draft",
+  )!.defaultChat!;
   ctx.after(() => stopAgentTurn(t, chat));
 
   t.askForm(form("elicit-1"));
 
-  const turn = (t.host.server.stateOf(chat) as ChatState).activeTurn;
+  const turn = t.host.server.chatState(chat)!.activeTurn;
   assert.equal(turn?.message.origin?.kind, "systemNotification");
   assert.equal(turn?.responseParts.at(-1)?.kind, ResponsePartKind.InputRequest);
   assert.deepEqual(elicitationsResolved(t.calls), []);
@@ -2920,12 +2908,11 @@ const withSubagent = async () => {
     turn.responseParts.flatMap(p =>
       p.kind === ResponsePartKind.ToolCall ? [p.toolCall] : [],
     );
-  const subagentState = () =>
-    t.host.server.stateOf(subagentChat) as ChatState | undefined;
+  const subagentState = () => t.host.server.chatState(subagentChat);
   const catalogEntry = () =>
-    (t.host.server.stateOf(t.draft) as SessionState).chats.find(
-      c => c.resource === subagentChat,
-    );
+    t.host.server
+      .sessionState(t.draft)!
+      .chats.find(c => c.resource === subagentChat);
   return { ...t, subagentChat, toolCallsOf, subagentState, catalogEntry };
 };
 
@@ -3627,12 +3614,12 @@ test("a subagent still running when its turn fails ends with it", async () => {
   await settle();
 
   const chatOf = (id: string) => ({
-    states: (
-      t.host.server.stateOf(`${t.chat}/subagent/${id}`) as ChatState
-    ).turns.map(turn => turn.state),
-    status: (t.host.server.stateOf(t.draft) as SessionState).chats.find(
-      c => c.resource === `${t.chat}/subagent/${id}`,
-    )?.status,
+    states: t.host.server
+      .chatState(`${t.chat}/subagent/${id}`)!
+      .turns.map(turn => turn.state),
+    status: t.host.server
+      .sessionState(t.draft)!
+      .chats.find(c => c.resource === `${t.chat}/subagent/${id}`)?.status,
   });
   assert.deepEqual(chatOf("a1"), {
     states: [TurnState.Complete],
@@ -3671,10 +3658,7 @@ test("a subagent replayed before its session is opened is one of its chats", asy
   await t.hooks.materialize(SESSION);
 
   assert.deepEqual(
-    (t.host.server.stateOf(SESSION) as SessionState).chats.map(c => [
-      c.resource,
-      c.status,
-    ]),
+    t.host.server.sessionState(SESSION)!.chats.map(c => [c.resource, c.status]),
     [
       [CHAT, SessionStatus.Idle],
       [`${CHAT}/subagent/c1`, SessionStatus.Idle],
@@ -3697,8 +3681,7 @@ test("a replayed subagent's chat is named with its call's id encoded", async () 
 
   const chat = `${t.chat}/subagent/${encodeURIComponent(id)}`;
   assert.equal(
-    (t.host.server.stateOf(chat) as ChatState | undefined)?.activeTurn?.message
-      .text,
+    t.host.server.chatState(chat)?.activeTurn?.message.text,
     "Count them",
   );
 });
@@ -3910,9 +3893,9 @@ test("a subagent's chat goes with its chat's unload, and isn't looked up again",
   assert.equal(existed, true);
   assert.equal(t.host.server.has(subagentChat), false);
   assert.equal(
-    (t.host.server.stateOf(SESSION) as SessionState).chats.some(
-      c => c.resource === subagentChat,
-    ),
+    t.host.server
+      .sessionState(SESSION)!
+      .chats.some(c => c.resource === subagentChat),
     false,
   );
   assert.equal(t.calls.length, callsBefore);
@@ -3962,7 +3945,7 @@ test("a load the agent never answers ends its replayed turn and keeps the queue"
   } as StateAction);
 
   await assert.rejects(loading, /didn't load the session/);
-  const state = host.server.stateOf(CHAT) as ChatState;
+  const state = host.server.chatState(CHAT)!;
   assert.equal(state.activeTurn, undefined);
   assert.equal(state.turns.at(-1)?.message.text, "hello");
   assert.equal(state.queuedMessages?.length, 1);
@@ -4005,12 +3988,8 @@ test("a load's history settles once the agent says it has replayed, not when it 
   t.listChanged({ sessions: [row("s1")] });
 
   const loading = t.hooks.materialize(CHAT);
-  await waitFor(
-    () =>
-      (t.host.server.stateOf(CHAT) as ChatState | undefined)?.turns.length ===
-      1,
-  );
-  const state = t.host.server.stateOf(CHAT) as ChatState;
+  await waitFor(() => t.host.server.chatState(CHAT)?.turns.length === 1);
+  const state = t.host.server.chatState(CHAT)!;
 
   assert.equal(state.activeTurn, undefined);
   assert.equal(state.turns.at(-1)?.message.text, "hello");
@@ -4035,7 +4014,7 @@ test("a load retried after one timed out replays the history once", async () => 
   await hooks.materialize(CHAT);
 
   assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
+    host.server.chatState(CHAT)!.turns.map(t => t.message.text),
     ["hello"],
   );
 });
@@ -4050,7 +4029,7 @@ test("a chat whose session runs in a background job opens read-only with its his
   listChanged({ sessions: [row("s1")] });
 
   await hooks.materialize(CHAT);
-  const state = host.server.stateOf(CHAT) as ChatState;
+  const state = host.server.chatState(CHAT)!;
   const rejection = clientAction(CHAT, {
     type: ActionType.ChatTurnStarted,
     turnId: "t1",
@@ -4074,7 +4053,7 @@ const reads = (calls: { method: string; args: unknown[] }[]) =>
 const loads = (calls: { method: string; args: unknown[] }[]) =>
   calls.filter(c => c.method === "loadSession").length;
 const turnTexts = (host: AcpAgentHost) =>
-  (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text);
+  host.server.chatState(CHAT)!.turns.map(t => t.message.text);
 
 test("a watched chat follows its session, reading only what was added, and opens as Chat's own once its owner is gone", async ctx => {
   const claude = fakeClaude(ctx);
@@ -4109,10 +4088,7 @@ test("a watched chat follows its session, reading only what was added, and opens
     ["s1", "2"],
   ]);
   assert.deepEqual(followed, ["hello", "next"]);
-  assert.equal(
-    (t.host.server.stateOf(CHAT) as ChatState).interactivity,
-    undefined,
-  );
+  assert.equal(t.host.server.chatState(CHAT)!.interactivity, undefined);
   assert.equal(loads(t.calls), 1);
   assert.deepEqual(turnTexts(t.host), ["hello", "next"]);
 });
@@ -4125,7 +4101,7 @@ test("a turn running in a watched chat's session stays open, followed until its 
   t.host.followMs = 5;
   t.listChanged({ sessions: [indexedRow("s1", { state: "running" })] });
   await t.hooks.materialize(CHAT);
-  const state = () => t.host.server.stateOf(CHAT) as ChatState;
+  const state = () => t.host.server.chatState(CHAT)!;
   const open = state().activeTurn?.message.text;
 
   t.history.push({
@@ -4171,7 +4147,7 @@ test("a watched chat whose follow read fails reads again while its turn there ru
   t.host.followMs = 5;
   t.listChanged({ sessions: [indexedRow("s1", { state: "running" })] });
   await t.hooks.materialize(CHAT);
-  const state = () => t.host.server.stateOf(CHAT) as ChatState;
+  const state = () => t.host.server.chatState(CHAT)!;
 
   fail = true;
   t.history.push({
@@ -4229,9 +4205,8 @@ test("a session the agent won't load, as another process runs it, opens watched 
   assert.deepEqual(turnTexts(t.host), ["hello"]);
   assert.match(rejection ?? "", /running in another Claude Code process/);
   assert.equal(
-    (t.host.server.stateOf(SESSION) as SessionState).chats.find(
-      c => c.resource === CHAT,
-    )?.interactivity,
+    t.host.server.sessionState(SESSION)!.chats.find(c => c.resource === CHAT)
+      ?.interactivity,
     ChatInteractivity.ReadOnly,
   );
 });
@@ -4247,9 +4222,9 @@ test("a prompt the agent refuses, as another process runs its session, fails say
     startedAt: new Date().toISOString(),
     message: { text: "again" },
   } as StateAction);
-  const interactivity = (
-    t.host.server.stateOf(t.draft) as SessionState
-  ).chats.find(c => c.resource === t.chat)?.interactivity;
+  const interactivity = t.host.server
+    .sessionState(t.draft)!
+    .chats.find(c => c.resource === t.chat)?.interactivity;
   t.host.server.isSubscribed = () => true;
   t.listChanged({ sessions: [{ ...row("draft"), updatedAt: "later" }] });
   await waitFor(() => reads(t.calls).length === 1);
@@ -4317,7 +4292,7 @@ test("a watched chat subscribed to with its session at once keeps its history", 
   await Promise.all([hooks.materialize(SESSION), hooks.materialize(CHAT)]);
 
   assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
+    host.server.chatState(CHAT)!.turns.map(t => t.message.text),
     ["hello"],
   );
 });
@@ -4441,7 +4416,7 @@ test("a chat Chat stopped showing is closed on the agent, and loads again when o
   assert.deepEqual(closed(calls), [["s1"]]);
   assert.equal(calls.filter(c => c.method === "loadSession").length, 2);
   assert.deepEqual(
-    (host.server.stateOf(CHAT) as ChatState).turns.map(t => t.message.text),
+    host.server.chatState(CHAT)!.turns.map(t => t.message.text),
     ["hello"],
   );
 });
@@ -4532,7 +4507,7 @@ test("a shell command drops a leading cd into the session's cwd only", () => {
 });
 
 const sessionTitle = (t: { host: AcpAgentHost; draft: string }) =>
-  (t.host.server.stateOf(t.draft) as SessionState).title;
+  t.host.server.sessionState(t.draft)!.title;
 
 test("a new Codex session is titled by Codex after its first turn", async ctx => {
   const cli = fakeCodex(ctx, "echo 'First steps'");

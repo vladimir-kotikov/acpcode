@@ -3,6 +3,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentConfig } from "../acp/agents/config.ts";
+import { isMatching } from "ts-pattern";
 
 /** Written by the host once it owns the port. */
 export interface HostInfo {
@@ -56,6 +57,8 @@ export const windowFolders = (windows: WindowInfo[]): string[] => [
 
 export const readJson = <T>(file: string): T | undefined => {
   try {
+    // Only for the host's own files, which it writes as `T`.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     return JSON.parse(fs.readFileSync(file, "utf8")) as T;
   } catch {
     return undefined;
@@ -67,6 +70,6 @@ export const isAlive = (pid: number): boolean => {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    return isMatching({ code: "EPERM" }, err);
   }
 };

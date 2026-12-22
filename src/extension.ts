@@ -4,16 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vscode from "vscode";
-import { setBridgesDir } from "./acp/bridges.ts";
-import {
-  checkBridgeUpdates,
-  installBridges,
-  UPDATE_CHECK_INTERVAL_MS,
-} from "./bridgeInstaller.ts";
 import {
   addAgentCommand,
   editAgentsConfigCommand,
 } from "./acp/agents/commands.ts";
+import { setBridgesDir } from "./acp/bridges.ts";
 import {
   hostFiles,
   isAlive,
@@ -22,6 +17,11 @@ import {
   type HostInfo,
   type WindowInfo,
 } from "./ahp/hostFiles.ts";
+import {
+  checkBridgeUpdates,
+  installBridges,
+  UPDATE_CHECK_INTERVAL_MS,
+} from "./bridgeInstaller.ts";
 import { getAgents } from "./settings.ts";
 
 export const activate = (context: vscode.ExtensionContext) => {

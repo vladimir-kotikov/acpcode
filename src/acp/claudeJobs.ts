@@ -7,7 +7,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { isMatching, P } from "ts-pattern";
 import { sequentially } from "../shared/sequentially.ts";
+import { asRecord, errorMessage } from "../shared/untyped.ts";
 
 const run = promisify(execFile);
 
@@ -19,7 +21,7 @@ const TIMEOUT_MS = 30_000;
 const JOB_ID = /^\w[\w-]*$/;
 
 const isMissing = (err: unknown): boolean =>
-  ["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
+  isMatching({ code: P.union("ENOENT", "ENOTDIR") }, err);
 
 /** The short ids of the jobs running `sessionId`. */
 const findJobs = async (
@@ -42,7 +44,7 @@ const findJobs = async (
       .map(id =>
         fs
           .readFile(path.join(jobs, id, "state.json"), "utf8")
-          .then(text => JSON.parse(text) as { sessionId?: string })
+          .then(text => asRecord(JSON.parse(text)))
           .then(
             state => (state.sessionId === sessionId ? id : undefined),
             (err: unknown) => {
@@ -72,8 +74,8 @@ const claude = async (
     );
     return (stdout + stderr).trim();
   } catch (err) {
-    const { stdout = "" } = err as { stdout?: string };
-    throw new Error(`${(err as Error).message}${stdout}`.trim(), {
+    const { stdout } = asRecord(err);
+    throw new Error(`${errorMessage(err)}${String(stdout ?? "")}`.trim(), {
       cause: err,
     });
   }
@@ -93,7 +95,7 @@ export const removeClaudeJob = async (
       .catch((err: Error) => {
         // An exited job has nothing to stop: only a CLI that ran and said
         // no is fine.
-        if (typeof (err.cause as { code?: unknown }).code !== "number") {
+        if (typeof asRecord(err.cause).code !== "number") {
           throw err;
         }
       })
@@ -110,7 +112,7 @@ const isAlive = (pid: unknown): boolean => {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    return isMatching({ code: "EPERM" }, err);
   }
 };
 
@@ -141,7 +143,7 @@ export const sessionOwner = async (
         file =>
           fs
             .readFile(path.join(registry, file), "utf8")
-            .then(text => JSON.parse(text) as Record<string, unknown>)
+            .then(text => asRecord(JSON.parse(text)))
             .catch(() => undefined), // gone, or being rewritten
       ),
   );

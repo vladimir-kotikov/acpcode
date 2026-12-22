@@ -1,6 +1,7 @@
 // Codex, through codex-acp.
 import { execFile } from "node:child_process";
 import * as os from "node:os";
+import { asRecord } from "../../shared/untyped.ts";
 import {
   plainForm,
   withFreeText,
@@ -15,15 +16,8 @@ import type { AgentKind } from "./kinds.ts";
 export const UNANSWERED_QUESTION_NOTICE =
   "Codex went ahead without your answer. Reply in a new message if it still matters.";
 
-type CodexMeta = {
-  role?: unknown;
-  questionId?: unknown;
-  isSecret?: unknown;
-  delivery?: unknown;
-};
-
 const codexMeta = (meta: Record<string, unknown> | null | undefined) =>
-  meta?.codex as CodexMeta | undefined;
+  asRecord(meta?.codex);
 
 /** The choice codex-acp adds to a select that has a note box, unless one of
  *  the select's own is called so. */
@@ -54,7 +48,7 @@ const formOf = (request: FormRequest): Form => {
   const notes = new Map(
     form.questions.flatMap(({ key, property }) => {
       const codex = codexMeta(property._meta);
-      return codex?.role === "user_note" && typeof codex.questionId === "string"
+      return codex.role === "user_note" && typeof codex.questionId === "string"
         ? [[codex.questionId, key] as const]
         : [];
     }),
@@ -64,11 +58,11 @@ const formOf = (request: FormRequest): Form => {
     ...asked,
     questions: asked.questions.map(question => ({
       ...withoutNotePointer(question),
-      ...(codexMeta(question.property._meta)?.isSecret === true && {
+      ...(codexMeta(question.property._meta).isSecret === true && {
         secret: true,
       }),
     })),
-    ...(codexMeta(request._meta)?.delivery === "async" && {
+    ...(codexMeta(request._meta).delivery === "async" && {
       unansweredNotice: UNANSWERED_QUESTION_NOTICE,
     }),
   };

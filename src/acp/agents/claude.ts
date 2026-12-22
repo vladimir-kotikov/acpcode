@@ -3,6 +3,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import { asRecord } from "../../shared/untyped.ts";
 import { removeClaudeJob, sessionOwner } from "../claudeJobs.ts";
 import { plainForm, withFreeText } from "../forms.ts";
 import { text, type ToolMeta, withToolMeta } from "../toolMeta.ts";
@@ -61,22 +62,14 @@ const toolNames = new Map<string, string>();
  *  (CLI 2.1.295 takes either; the first wins). A subagent's calls and text
  *  come in its own session (see `foldSubagent`). */
 const sharedToolCall = (update: SessionUpdate): SessionUpdate => {
-  const { toolName: name } =
-    (update._meta?.claudeCode as { toolName?: unknown } | undefined) ?? {};
+  const { toolName: name } = asRecord(update._meta?.claudeCode);
   if (
     update.sessionUpdate !== "tool_call" &&
     update.sessionUpdate !== "tool_call_update"
   ) {
     return update;
   }
-  const input = update.rawInput as
-    | {
-        description?: unknown;
-        command_description?: unknown;
-        message?: unknown;
-      }
-    | null
-    | undefined;
+  const input = asRecord(update.rawInput);
   const toolName = text(name) ?? toolNames.get(update.toolCallId);
   if (update.status === "completed" || update.status === "failed") {
     toolNames.delete(update.toolCallId);
@@ -84,14 +77,14 @@ const sharedToolCall = (update: SessionUpdate): SessionUpdate => {
     toolNames.set(update.toolCallId, toolName);
   }
   const intention =
-    typeof input?.description === "string"
+    typeof input.description === "string"
       ? text(input.description)
-      : text(input?.command_description);
+      : text(input.command_description);
   const meta: ToolMeta = {
     ...(toolName && { toolName }),
     ...(intention && { intention }),
     ...(toolName === HANDBACK_TOOL && {
-      handback: { report: text(input?.message) },
+      handback: { report: text(input.message) },
     }),
   };
   const content = update.content?.map(item =>

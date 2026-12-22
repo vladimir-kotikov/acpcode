@@ -4,6 +4,7 @@ import {
   IS_CLIENT_DISPATCHABLE,
   JsonRpcErrorCodes,
   PathStyle,
+  ReconnectResultType,
   rootReducer,
   sessionReducer,
   type ActionEnvelope,
@@ -21,9 +22,10 @@ import {
   type Snapshot,
   type StateAction,
 } from "@microsoft/agent-host-protocol";
+import { WebSocketServer, type WebSocket } from "ws";
 import type { Disposable, Output } from "../shared/events.ts";
 import { sequentially } from "../shared/sequentially.ts";
-import { WebSocketServer, type WebSocket } from "ws";
+import { asRecord, errorMessage } from "../shared/untyped.ts";
 
 export const ROOT_CHANNEL = "ahp-root://";
 const PROTOCOL_VERSION = "1.0.0";
@@ -85,25 +87,41 @@ export interface AhpServerHooks {
   readonly completionTriggerCharacters?: string[];
 }
 
-type ChannelState = RootState | SessionState | ChatState;
 /** Which reducer a channel's state goes through. Not derivable from the URI:
  *  sessions created by the client live under its own `<provider>:/…` URI. */
-export type ChannelKind = "root" | "session" | "chat";
+type Channel =
+  | { kind: "root"; state: RootState }
+  | { kind: "session"; state: SessionState }
+  | { kind: "chat"; state: ChatState };
+export type ChannelKind = Channel["kind"];
 
+// The action is the channel's own: hooks only dispatch the matching kind, and
+// each reducer ignores (and logs) what isn't its.
+/* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 const reduce = (
-  kind: ChannelKind,
-  state: ChannelState,
+  channel: Channel,
   action: StateAction,
   log: (msg: string) => void,
-): ChannelState => {
-  if (kind === "root") {
-    return rootReducer(state as RootState, action as RootAction, log);
+): Channel => {
+  switch (channel.kind) {
+    case "root":
+      return {
+        ...channel,
+        state: rootReducer(channel.state, action as RootAction, log),
+      };
+    case "session":
+      return {
+        ...channel,
+        state: sessionReducer(channel.state, action as SessionAction, log),
+      };
+    case "chat":
+      return {
+        ...channel,
+        state: chatReducer(channel.state, action as ChatAction, log),
+      };
   }
-  if (kind === "session") {
-    return sessionReducer(state as SessionState, action as SessionAction, log);
-  }
-  return chatReducer(state as ChatState, action as ChatAction, log);
 };
+/* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
 
 /** A minimal Agent Host Protocol server: one authoritative state tree per
  *  channel, mutated only through the protocol package's own reducers (the
@@ -111,8 +129,7 @@ const reduce = (
  *  action means), sequenced and broadcast to subscribers. Knows nothing about
  *  agents — `AhpServerHooks` supplies everything channel-specific. */
 export class AhpServer implements Disposable {
-  private readonly states = new Map<string, ChannelState>();
-  private readonly kinds = new Map<string, ChannelKind>();
+  private readonly channels = new Map<string, Channel>();
   private readonly subscribers = new Map<string, Set<AhpConnection>>();
   private readonly connections = new Set<AhpConnection>();
   private readonly replayBuffer: ActionEnvelope[] = [];
@@ -160,24 +177,28 @@ export class AhpServer implements Disposable {
     return !!this.subscribers.get(channel)?.size;
   }
 
-  stateOf(channel: string): ChannelState | undefined {
-    return this.states.get(channel);
+  sessionState(channel: string): SessionState | undefined {
+    const found = this.channels.get(channel);
+    return found?.kind === "session" ? found.state : undefined;
+  }
+
+  chatState(channel: string): ChatState | undefined {
+    const found = this.channels.get(channel);
+    return found?.kind === "chat" ? found.state : undefined;
   }
 
   has(channel: string): boolean {
-    return this.states.has(channel);
+    return this.channels.has(channel);
   }
 
   /** Seeds a channel's initial state. No action is broadcast — nobody can be
    *  subscribed to a channel that didn't exist yet. */
-  create(channel: string, kind: ChannelKind, state: ChannelState): void {
-    this.states.set(channel, state);
-    this.kinds.set(channel, kind);
+  create(channel: string, created: Channel): void {
+    this.channels.set(channel, created);
   }
 
   delete(channel: string): void {
-    this.states.delete(channel);
-    this.kinds.delete(channel);
+    this.channels.delete(channel);
     this.subscribers.delete(channel);
   }
 
@@ -200,11 +221,11 @@ export class AhpServer implements Disposable {
     origin: ActionOrigin | undefined,
     rejectionReason?: string,
   ): void {
-    const state = this.states.get(channel);
-    if (state && !rejectionReason) {
-      this.states.set(
+    const found = this.channels.get(channel);
+    if (found && !rejectionReason) {
+      this.channels.set(
         channel,
-        reduce(this.kinds.get(channel)!, state, action, msg =>
+        reduce(found, action, msg =>
           this.output.appendLine(`[reducer] ${channel}: ${msg}`),
         ),
       );
@@ -232,7 +253,7 @@ export class AhpServer implements Disposable {
   private snapshot(channel: string): Snapshot {
     return {
       resource: channel,
-      state: this.states.get(channel)!,
+      state: this.channels.get(channel)!.state,
       fromSeq: this.serverSeq,
     } as Snapshot;
   }
@@ -241,10 +262,10 @@ export class AhpServer implements Disposable {
     channel: string,
     connection: AhpConnection,
   ): Promise<Snapshot | undefined> {
-    if (!this.states.has(channel)) {
+    if (!this.channels.has(channel)) {
       await this.hooks.materialize(channel);
     }
-    if (!this.states.has(channel)) {
+    if (!this.channels.has(channel)) {
       return undefined;
     }
     let set = this.subscribers.get(channel);
@@ -323,18 +344,18 @@ export class AhpServer implements Disposable {
       snapshot ? [] : [channel],
     );
     if (!canReplay) {
-      return { type: "snapshot", snapshots } as ReconnectResult;
+      return { type: ReconnectResultType.Snapshot, snapshots };
     }
     const wanted = new Set(params.subscriptions);
     return {
-      type: "replay",
+      type: ReconnectResultType.Replay,
       actions: this.replayBuffer.filter(
         envelope =>
           envelope.serverSeq > params.lastSeenServerSeq &&
           wanted.has(envelope.channel),
       ),
       missing,
-    } as ReconnectResult;
+    };
   }
 
   private dispatchFromClient(
@@ -345,7 +366,7 @@ export class AhpServer implements Disposable {
       clientId: connection.clientId ?? "",
       clientSeq: params.clientSeq,
     };
-    if (!this.states.has(params.channel)) {
+    if (!this.channels.has(params.channel)) {
       return; // spec: actions on unknown channels are silently ignored
     }
     if (!IS_CLIENT_DISPATCHABLE[params.action.type]) {
@@ -452,6 +473,9 @@ export class AhpServer implements Disposable {
     try {
       const result = await this.handle(
         message.method,
+        // Each method's params as the protocol defines them; the SDK has no
+        // validators to check that with.
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
         (message.params ?? {}) as never,
         connection,
       );
@@ -476,10 +500,8 @@ export class AhpServer implements Disposable {
           id: message.id,
           error: {
             code,
-            message: err instanceof Error ? err.message : String(err),
-            ...((err as { data?: unknown }).data
-              ? { data: (err as { data?: unknown }).data }
-              : {}),
+            message: errorMessage(err),
+            ...(asRecord(err).data ? { data: asRecord(err).data } : {}),
           },
         });
       }

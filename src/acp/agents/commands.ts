@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { getAgents, saveAgents } from "../../settings.ts";
 import { withAgentCli } from "../bridges.ts";
+import { errorMessage } from "../../shared/untyped.ts";
 import type { AgentConfig } from "./config.ts";
 import { KINDS } from "./kinds.ts";
 
@@ -12,9 +13,12 @@ const missingCli = (kind: AgentConfig["kind"]): string | undefined => {
     withAgentCli(kind, process.env);
     return undefined;
   } catch (err) {
-    return (err as Error).message;
+    return errorMessage(err);
   }
 };
+
+const isKind = (id: string): id is AgentConfig["kind"] =>
+  Object.hasOwn(KINDS, id);
 
 export const editAgentsConfigCommand = async () =>
   await vscode.commands.executeCommand(
@@ -24,11 +28,11 @@ export const editAgentsConfigCommand = async () =>
 
 export const addAgentCommand = async (): Promise<void> => {
   const kindPick = await vscode.window.showQuickPick(
-    Object.entries(KINDS).map(([id, kind]) => ({
-      label: kind.label,
-      description: kind.description,
-      id: id as AgentConfig["kind"],
-    })),
+    Object.entries(KINDS).flatMap(([id, kind]) =>
+      isKind(id)
+        ? [{ label: kind.label, description: kind.description, id }]
+        : [],
+    ),
     { title: "Add Agent", placeHolder: "Select an agent kind" },
   );
   if (!kindPick) {

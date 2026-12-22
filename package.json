@@ -149,6 +149,7 @@
     "@agentclientprotocol/sdk": "^2.12.1",
     "@microsoft/agent-host-protocol": "^1.1.0",
     "diff": "^8.0.4",
+    "ts-pattern": "^5.9.2",
     "ws": "^8.22.1"
   },
   "devDependencies": {

@@ -7,9 +7,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { readJson } from "../ahp/hostFiles.ts";
+import { asRecord, errorMessage } from "../shared/untyped.ts";
 import { type AgentConfig, agentEnv } from "./agents/config.ts";
 import { KINDS } from "./agents/kinds.ts";
-import { readJson } from "../ahp/hostFiles.ts";
 
 type Kind = AgentConfig["kind"];
 
@@ -124,12 +125,12 @@ const writeCurrent = (kind: Kind, current: InstalledBridge): void => {
 const entryPoint = (kind: Kind, version: string): string => {
   const { packageName, binName } = bridgeOf(kind);
   const pkgDir = path.join(kindDir(kind), version, "node_modules", packageName);
-  const binRel = (
-    JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as {
-      bin?: Record<string, string>;
-    }
-  ).bin?.[binName];
-  if (!binRel) {
+  const binRel = asRecord(
+    asRecord(
+      JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")),
+    ).bin,
+  )[binName];
+  if (typeof binRel !== "string" || !binRel) {
     throw new Error(
       `${packageName} package does not declare a "${binName}" bin entry`,
     );
@@ -196,11 +197,23 @@ export const resolveBridgeVersion = async (
   spec: string,
 ): Promise<string> => {
   // A range matching several versions lists them all, oldest first.
-  const resolved = JSON.parse(
-    await npm(["view", `${bridgePackage(kind)}@${spec}`, "version", "--json"]),
-  ) as string | string[] | undefined;
+  const resolved: unknown = [
+    JSON.parse(
+      await npm([
+        "view",
+        `${bridgePackage(kind)}@${spec}`,
+        "version",
+        "--json",
+      ]),
+    ),
+  ]
+    .flat()
+    .at(-1);
   // No match at all is npm's own E404.
-  return Array.isArray(resolved) ? resolved.at(-1)! : resolved!;
+  if (typeof resolved !== "string") {
+    throw new Error(`npm view printed no version of ${spec}`);
+  }
+  return resolved;
 };
 
 /** Removes the temp dirs of installs that died midway (a crash, a killed
@@ -278,7 +291,7 @@ const install = async (
   } catch (err) {
     const keeping = current ? ` Still using ${current.version}.` : "";
     throw new Error(
-      `${packageName}@${version} doesn't work with ACP Code: ${err instanceof Error ? err.message : String(err)}.${keeping}`,
+      `${packageName}@${version} doesn't work with ACP Code: ${errorMessage(err)}.${keeping}`,
     );
   }
 
@@ -323,15 +336,14 @@ const npm = async (args: string[]): Promise<string> => {
     // The error's message repeats the command line and npm's whole stderr;
     // its first "npm error" lines (code, summary) are what a notification
     // needs.
-    const detail = ((err as { stderr?: string }).stderr ?? "")
+    const { stderr } = asRecord(err);
+    const detail = (typeof stderr === "string" ? stderr : "")
       .split("\n")
       .filter(line => line.startsWith("npm error "))
       .map(line => line.slice("npm error ".length).trim())
       .filter(line => line && !line.startsWith("A complete log"))
       .slice(0, 2)
       .join(" — ");
-    throw new Error(
-      `npm ${args[0]} failed: ${detail || (err as Error).message}`,
-    );
+    throw new Error(`npm ${args[0]} failed: ${detail || errorMessage(err)}`);
   }
 };

@@ -11,8 +11,10 @@ import type {
   SessionConfigSchema,
   SessionModelInfo,
 } from "@microsoft/agent-host-protocol";
+import { isMatching, P } from "ts-pattern";
 import type { AgentConfig } from "../acp/agents/config.ts";
 import { KINDS } from "../acp/agents/kinds.ts";
+import { asJetbrainsAirMeta } from "../shared/untyped.ts";
 
 export type ConfigValue = string | boolean;
 type AgentKind = AgentConfig["kind"];
@@ -48,8 +50,11 @@ const placement = (option: SessionConfigOption, kind: AgentKind): Placement => {
   return { key: KEY_PREFIX + option.id, toAhp: {} };
 };
 
+const toAhpId = (where: Placement, value: string): string =>
+  where.toAhp[value] ?? value;
+
 const toAhp = (where: Placement, value: ConfigValue): ConfigValue =>
-  typeof value === "string" ? (where.toAhp[value] ?? value) : value;
+  typeof value === "string" ? toAhpId(where, value) : value;
 
 const fromAhp = (where: Placement, value: unknown): unknown =>
   typeof value === "string"
@@ -99,7 +104,7 @@ const property = (
   return {
     ...common,
     type: "string",
-    enum: values.map(v => toAhp(where, v.value) as string),
+    enum: values.map(v => toAhpId(where, v.value)),
     enumLabels: values.map(v => v.name),
     enumDescriptions: values.some(v => v.description)
       ? values.map(v => v.description ?? "")
@@ -157,10 +162,13 @@ interface ReasoningEfforts {
 const reasoningEfforts = (
   entry: SessionConfigSelectOption,
 ): ReasoningEfforts | undefined => {
-  const jetbrains = entry._meta?.jetbrains as
-    { air?: { reasoningEfforts?: ReasoningEfforts } } | undefined;
-  const efforts = jetbrains?.air?.reasoningEfforts;
-  return Array.isArray(efforts?.values) ? efforts : undefined;
+  const efforts = asJetbrainsAirMeta(entry._meta).reasoningEfforts;
+  return isMatching(
+    { values: P.array(P.string), recommended: P.optional(P.string) },
+    efforts,
+  )
+    ? efforts
+    : undefined;
 };
 
 /** The effort picker for a model with these levels. The session's option
@@ -178,13 +186,15 @@ const effortFor = (
       value => known.find(v => v.value === value) ?? { value, name: value },
     ),
   ];
-  const current = rows.some(v => v.value === effort.currentValue)
-    ? effort.currentValue
-    : (recommended ?? rows[0]?.value);
+  const current =
+    rows.find(v => v.value === effort.currentValue)?.value ??
+    recommended ??
+    rows[0]?.value ??
+    "";
   return property({
     ...effort,
     type: "select",
-    currentValue: current as string,
+    currentValue: current,
     options: rows,
   });
 };

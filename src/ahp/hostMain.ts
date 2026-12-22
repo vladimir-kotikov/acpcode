@@ -70,7 +70,7 @@ const loadAgents = (): boolean => {
   const next = JSON.stringify(config?.agents ?? []);
   const changed = next !== agentsJson;
   agentsJson = next;
-  agents = JSON.parse(next) as AgentConfig[];
+  agents = structuredClone(config?.agents ?? []);
   return changed;
 };
 loadAgents();

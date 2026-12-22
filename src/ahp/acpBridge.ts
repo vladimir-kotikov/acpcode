@@ -67,9 +67,10 @@ import type { AgentConnectionPool } from "../acp/agentPool.ts";
 import type { AgentConfig } from "../acp/agents/config.ts";
 import { KINDS, type ModelCall } from "../acp/agents/kinds.ts";
 import { agentProcessEnv } from "../acp/bridges.ts";
-import { toolMetaOf } from "../acp/toolMeta.ts";
+import { text, toolMetaOf } from "../acp/toolMeta.ts";
 import type { Disposable, Output } from "../shared/events.ts";
 import { sequentially } from "../shared/sequentially.ts";
+import { asJetbrainsAirMeta, asRecord } from "../shared/untyped.ts";
 import {
   TRIGGER_CHARACTERS,
   commandItems,
@@ -273,19 +274,16 @@ interface Binding extends Lane {
 /** The bridge's session index (`sessionIndex`) reports each row's activity
  *  and archive state in `_meta.jetbrains.air`. Without it, rows are idle. */
 export const rowStatus = (info: SessionInfo): SessionStatus => {
-  const air = (
-    info._meta?.jetbrains as
-      { air?: { state?: string; archived?: boolean } } | undefined
-  )?.air;
+  const air = asJetbrainsAirMeta(info._meta);
   const state =
-    air?.state === "running"
+    air.state === "running"
       ? SessionStatus.InProgress
-      : air?.state === "error"
+      : air.state === "error"
         ? SessionStatus.Error
-        : air?.state === "requires_action"
+        : air.state === "requires_action"
           ? SessionStatus.InputNeeded
           : SessionStatus.Idle;
-  return air?.archived ? state | SessionStatus.IsArchived : state;
+  return air.archived ? state | SessionStatus.IsArchived : state;
 };
 
 /** Why Chat can't send to a chat something else runs. */
@@ -299,8 +297,7 @@ const isAuthRequired = (err: unknown): boolean =>
 /** The ACP session a listed one was forked from, if the session index knows:
  *  it only reads that from the head of the transcript. */
 const forkedFrom = (info: SessionInfo): string | undefined =>
-  (info._meta?.jetbrains as { air?: { forkedFrom?: string } } | undefined)?.air
-    ?.forkedFrom;
+  text(asJetbrainsAirMeta(info._meta).forkedFrom);
 
 const directoryUris = (binding: Binding): string[] =>
   [binding.cwd, ...binding.additionalDirectories].map(
@@ -337,14 +334,12 @@ const inputFields = (
   if (rawInput === undefined) {
     return {};
   }
-  const command =
-    tracking.kind === "execute" &&
-    (rawInput as { command?: unknown } | null)?.command;
+  const command = tracking.kind === "execute" && asRecord(rawInput).command;
   tracking.command ||= typeof command === "string";
   return {
     toolInput: JSON.stringify(
       typeof command === "string" && cwd !== undefined
-        ? { ...(rawInput as object), command: withoutCdInto(command, cwd) }
+        ? { ...asRecord(rawInput), command: withoutCdInto(command, cwd) }
         : rawInput,
       null,
       2,
@@ -734,7 +729,10 @@ export class AcpAgentHost implements Disposable {
       output,
       () => this.defaultCwd() && pathToFileURL(this.defaultCwd()).href,
     );
-    this.server.create(ROOT_CHANNEL, "root", { agents: this.agentInfos() });
+    this.server.create(ROOT_CHANNEL, {
+      kind: "root",
+      state: { agents: this.agentInfos() },
+    });
   }
 
   /** A turn is running (possibly waiting on a permission prompt). */
@@ -857,7 +855,7 @@ export class AcpAgentHost implements Disposable {
   /** A client changed the session's directory set (already applied to its
    *  state): hand the new set to every ACP session of the session's chats. */
   private syncDirectories(sessionUri: string): void {
-    const state = this.server.stateOf(sessionUri) as SessionState;
+    const state = this.server.sessionState(sessionUri)!;
     const [, ...rest] = (state.workingDirectories ?? [])
       .filter(uri => uri.startsWith("file:"))
       .map(uri => fileURLToPath(uri));
@@ -886,7 +884,7 @@ export class AcpAgentHost implements Disposable {
   }
 
   private applyDirectories(binding: Binding): Promise<void> {
-    const state = this.server.stateOf(binding.sessionUri) as SessionState;
+    const state = this.server.sessionState(binding.sessionUri)!;
     const [, ...rest] = (state.workingDirectories ?? [])
       .filter(uri => uri.startsWith("file:"))
       .map(uri => fileURLToPath(uri));
@@ -1323,8 +1321,7 @@ export class AcpAgentHost implements Disposable {
   /** The session is open in Chat: its own channel follows a rename or an
    *  archive made elsewhere, as the root list does. */
   private mirrorRow(binding: Binding, summary: SessionSummary): void {
-    const state = this.server.stateOf(binding.sessionUri) as
-      SessionState | undefined;
+    const state = this.server.sessionState(binding.sessionUri);
     if (!state) {
       return;
     }
@@ -1376,9 +1373,7 @@ export class AcpAgentHost implements Disposable {
       }
       const live = this.byAcpSession.get(`${agent.name}\0${info.sessionId}`);
       // A row without its state (no session index) says nothing.
-      const { state } =
-        (info._meta?.jetbrains as { air?: { state?: unknown } } | undefined)
-          ?.air ?? {};
+      const { state } = asJetbrainsAirMeta(info._meta);
       if (state === "running") {
         // Claude's row runs as long as its background subagents do: that
         // says nothing of the turn.
@@ -1635,7 +1630,10 @@ export class AcpAgentHost implements Disposable {
       );
     }
     this.bindings.set(params.chat, binding);
-    this.server.create(params.chat, "chat", this.chatState(binding));
+    this.server.create(params.chat, {
+      kind: "chat",
+      state: this.chatState(binding),
+    });
     const loaded = this.ensureLoaded(binding);
     // A fork made with an edited message: the message is the new chat's
     // first turn, so it starts once the copied history has replayed.
@@ -1713,7 +1711,10 @@ export class AcpAgentHost implements Disposable {
       origin: { kind: ChatOriginKind.Tool, chat: holder.chatUri, toolCallId },
     };
     lane.summary = summary;
-    this.server.create(lane.chatUri, "chat", { ...summary, turns: [] });
+    this.server.create(lane.chatUri, {
+      kind: "chat",
+      state: { ...summary, turns: [] },
+    });
     if (this.server.has(binding.sessionUri)) {
       this.server.dispatch(binding.sessionUri, {
         type: ActionType.SessionChatAdded,
@@ -1797,7 +1798,10 @@ export class AcpAgentHost implements Disposable {
       // Another subscribe may have made it meanwhile.
       if (!this.server.has(binding.chatUri)) {
         binding.owner = owner;
-        this.server.create(binding.chatUri, "chat", this.chatState(binding));
+        this.server.create(binding.chatUri, {
+          kind: "chat",
+          state: this.chatState(binding),
+        });
         if (owner) {
           this.watch(binding, owner);
         }
@@ -1809,11 +1813,12 @@ export class AcpAgentHost implements Disposable {
     await loaded.catch(() => undefined);
     if (!this.server.has(binding.sessionUri)) {
       // A fork's session is its primary chat's.
-      this.server.create(
-        binding.sessionUri,
-        "session",
-        this.sessionState(this.bindings.get(binding.sessionUri) ?? binding),
-      );
+      this.server.create(binding.sessionUri, {
+        kind: "session",
+        state: this.sessionState(
+          this.bindings.get(binding.sessionUri) ?? binding,
+        ),
+      });
     }
     if (channel === binding.chatUri) {
       await loaded;
@@ -1903,7 +1908,7 @@ export class AcpAgentHost implements Disposable {
     ) {
       return;
     }
-    const chat = this.server.stateOf(binding.chatUri) as ChatState | undefined;
+    const chat = this.server.chatState(binding.chatUri);
     if (
       binding.turnId ||
       binding.run ||
@@ -2085,8 +2090,7 @@ export class AcpAgentHost implements Disposable {
         await this.readOwned(binding, client);
         return;
       }
-      const shown = this.server.stateOf(binding.chatUri) as
-        ChatState | undefined;
+      const shown = this.server.chatState(binding.chatUri);
       if (!binding.run && (shown?.turns.length || shown?.activeTurn)) {
         // A retry, after a load that failed or timed out part way: its
         // replay rebuilds the history rather than adding to it.
@@ -2164,8 +2168,7 @@ export class AcpAgentHost implements Disposable {
       if (!cursor) {
         // From the start: what's shown is read again.
         this.endTurn(binding, ActionType.ChatTurnComplete);
-        const shown = this.server.stateOf(binding.chatUri) as
-          ChatState | undefined;
+        const shown = this.server.chatState(binding.chatUri);
         if (shown?.turns.length) {
           this.server.dispatch(binding.chatUri, {
             type: ActionType.ChatTruncated,
@@ -2245,7 +2248,10 @@ export class AcpAgentHost implements Disposable {
       cwd,
       additional,
     );
-    this.server.create(binding.chatUri, "chat", this.chatState(binding));
+    this.server.create(binding.chatUri, {
+      kind: "chat",
+      state: this.chatState(binding),
+    });
     const open = () =>
       this.connect(binding)
         .then(client => client.newSession(cwd, binding.additionalDirectories))
@@ -2270,8 +2276,7 @@ export class AcpAgentHost implements Disposable {
           binding.create = undefined;
           void this.applyConfig(
             binding,
-            (this.server.stateOf(binding.sessionUri) as SessionState).config
-              ?.values ?? {},
+            this.server.sessionState(binding.sessionUri)!.config?.values ?? {},
           );
         });
     });
@@ -2282,12 +2287,15 @@ export class AcpAgentHost implements Disposable {
     return (known ? Promise.resolve() : ready.catch(() => undefined)).then(
       () => {
         const initial = this.sessionState(binding);
-        this.server.create(binding.sessionUri, "session", {
-          ...initial,
-          lifecycle: SessionLifecycle.Creating,
-          config: initial.config && {
-            ...initial.config,
-            values: { ...initial.config.values, ...params.config },
+        this.server.create(binding.sessionUri, {
+          kind: "session",
+          state: {
+            ...initial,
+            lifecycle: SessionLifecycle.Creating,
+            config: initial.config && {
+              ...initial.config,
+              values: { ...initial.config.values, ...params.config },
+            },
           },
         });
         ready.then(
@@ -2627,13 +2635,13 @@ export class AcpAgentHost implements Disposable {
         }
         binding.inputs!.delete(action.requestId);
         // Applied already: its answers are the drafts plus the action's.
-        const part = (
-          this.server.stateOf(binding.chatUri) as ChatState | undefined
-        )?.activeTurn?.responseParts.find(
-          p =>
-            p.kind === ResponsePartKind.InputRequest &&
-            p.request.id === action.requestId,
-        );
+        const part = this.server
+          .chatState(binding.chatUri)
+          ?.activeTurn?.responseParts.find(
+            p =>
+              p.kind === ResponsePartKind.InputRequest &&
+              p.request.id === action.requestId,
+          );
         this.answerInput(
           binding,
           pending,
@@ -2840,7 +2848,7 @@ export class AcpAgentHost implements Disposable {
       binding.drainPending = true;
       return;
     }
-    const chat = this.server.stateOf(binding.chatUri) as ChatState | undefined;
+    const chat = this.server.chatState(binding.chatUri);
     const next =
       oldestPending(chat, PendingMessageKind.Steering) ??
       oldestPending(chat, PendingMessageKind.Queued);
@@ -2865,7 +2873,7 @@ export class AcpAgentHost implements Disposable {
     const run = binding.run;
     const client = this.pool.get(binding.agent.name);
     const pending = oldestPending(
-      this.server.stateOf(binding.chatUri) as ChatState | undefined,
+      this.server.chatState(binding.chatUri),
       PendingMessageKind.Steering,
     );
     if (
@@ -2908,7 +2916,7 @@ export class AcpAgentHost implements Disposable {
       .finally(() => {
         binding.steering = false;
         const next = oldestPending(
-          this.server.stateOf(binding.chatUri) as ChatState | undefined,
+          this.server.chatState(binding.chatUri),
           PendingMessageKind.Steering,
         );
         if (binding.drainPending) {
@@ -2952,8 +2960,7 @@ export class AcpAgentHost implements Disposable {
     // The agent still waits on the turn's open forms, which Chat stops
     // asking once the turn ends: asked again in the next, drafts and all.
     const parts =
-      (this.server.stateOf(binding.chatUri) as ChatState | undefined)
-        ?.activeTurn?.responseParts ?? [];
+      this.server.chatState(binding.chatUri)?.activeTurn?.responseParts ?? [];
     const open = [...(binding.inputs ?? [])].map(([id, request]) => {
       const part = parts.find(
         p => p.kind === ResponsePartKind.InputRequest && p.request.id === id,
@@ -3347,8 +3354,7 @@ export class AcpAgentHost implements Disposable {
           call => call.turnId === turnId && call.phase !== "done",
         ) ||
         (!!liveSubagents(binding).length &&
-          !(this.server.stateOf(binding.chatUri) as ChatState | undefined)
-            ?.queuedMessages?.length));
+          !this.server.chatState(binding.chatUri)?.queuedMessages?.length));
     const done = (): Promise<void> =>
       this.untilIdle(binding, client, true).then(() =>
         this.idleWaitMs && busy() ? done() : undefined,
@@ -3499,13 +3505,11 @@ export class AcpAgentHost implements Disposable {
         currentTokens: update.used,
         tokenLimit: update.size,
         messagesLength:
-          (this.server.stateOf(binding.chatUri) as ChatState | undefined)?.turns
-            .length ?? 0,
+          this.server.chatState(binding.chatUri)?.turns.length ?? 0,
       };
       // Before the session channel exists (e.g. during a load), its
       // creation picks the reading up.
-      const state = this.server.stateOf(binding.sessionUri) as
-        SessionState | undefined;
+      const state = this.server.sessionState(binding.sessionUri);
       if (state) {
         this.server.dispatch(binding.sessionUri, {
           type: ActionType.SessionMetaChanged,
@@ -3520,8 +3524,7 @@ export class AcpAgentHost implements Disposable {
       }
       if (
         binding.replaying &&
-        (update._meta?.jetbrains as { air?: { loadReplayEnd?: unknown } })?.air
-          ?.loadReplayEnd === true
+        asJetbrainsAirMeta(update._meta).loadReplayEnd === true
       ) {
         this.endReplay(binding);
       }
@@ -4032,9 +4035,7 @@ export class AcpAgentHost implements Disposable {
         }),
       ).then(response => {
         const { method } =
-          response.action === "accept"
-            ? ((response.content as { method?: unknown } | null) ?? {})
-            : {};
+          response.action === "accept" ? asRecord(response.content) : {};
         if (!live()) {
           return false;
         }

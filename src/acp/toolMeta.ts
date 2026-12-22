@@ -5,6 +5,7 @@ import type {
   SessionUpdate,
   ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable";
+import { asRecord } from "../shared/untyped.ts";
 
 export interface ToolMeta {
   /** The agent's own name for the tool (e.g. "Bash"), where ACP only has a
@@ -31,25 +32,22 @@ export const text = (value: unknown): string | undefined =>
   typeof value === "string" && value ? value : undefined;
 
 export const toolMetaOf = (call: Pick<ToolCallUpdate, "_meta">): ToolMeta => {
-  const meta = call._meta?.acpcode as Record<string, unknown> | undefined;
-  const subagent = meta?.subagent as Record<string, unknown> | undefined;
-  const handback = meta?.handback as Record<string, unknown> | undefined;
+  const meta = asRecord(call._meta?.acpcode);
+  const { subagent, handback } = meta;
   return {
-    toolName: text(meta?.toolName),
-    intention: text(meta?.intention),
+    toolName: text(meta.toolName),
+    intention: text(meta.intention),
     subagent:
       subagent && typeof subagent === "object"
-        ? {
-            prompt: text(subagent.prompt),
-          }
+        ? { prompt: text(asRecord(subagent).prompt) }
         : undefined,
     handback:
       handback && typeof handback === "object"
-        ? { report: text(handback.report) }
+        ? { report: text(asRecord(handback).report) }
         : undefined,
-    parentToolCallId: text(meta?.parentToolCallId),
+    parentToolCallId: text(meta.parentToolCallId),
     unfinished:
-      meta?.unfinished === "cancelled" || meta?.unfinished === "disconnected"
+      meta.unfinished === "cancelled" || meta.unfinished === "disconnected"
         ? meta.unfinished
         : undefined,
   };
@@ -63,6 +61,6 @@ export const withToolMeta = <T extends SessionUpdate>(
   ...update,
   _meta: {
     ...update._meta,
-    acpcode: { ...(update._meta?.acpcode as object), ...meta },
+    acpcode: { ...asRecord(update._meta?.acpcode), ...meta },
   },
 });

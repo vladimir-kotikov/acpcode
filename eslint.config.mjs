@@ -23,6 +23,7 @@ export default [
     },
 
     rules: {
+      "@typescript-eslint/no-unsafe-type-assertion": "error",
       "@typescript-eslint/naming-convention": [
         "warn",
         {
@@ -43,6 +44,12 @@ export default [
         },
       ],
       "functional/no-loop-statements": "warn",
+      "functional/no-conditional-statements": [
+        "warn",
+        {
+          allowReturningBranches: "ifExhaustive",
+        },
+      ],
       "functional/prefer-property-signatures": "warn",
       "functional/prefer-tacit": "warn",
       // A reassignable callback gets captured by value by whatever it's passed
@@ -51,7 +58,7 @@ export default [
         "warn",
         {
           selector:
-            "VariableDeclaration[kind='let'] > :matches(VariableDeclarator[definite=true], VariableDeclarator > :matches(ArrowFunctionExpression, FunctionExpression).init)",
+            "VariableDeclaration[kind='let'] > VariableDeclarator:matches([definite=true], [init.type=/^(Arrow)?FunctionExpression$/])",
           message:
             "Late-bound callback: close over what it calls instead of reassigning it.",
         },
@@ -60,6 +67,13 @@ export default [
       eqeqeq: "warn",
       "no-throw-literal": "warn",
       semi: "warn",
+    },
+  },
+  {
+    // Fixtures are partial on purpose, and tests reach into internals.
+    files: ["**/*.test.ts"],
+    rules: {
+      "@typescript-eslint/no-unsafe-type-assertion": "off",
     },
   },
 ];

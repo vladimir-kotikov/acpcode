@@ -1,18 +1,20 @@
 import {
   client as createClientApp,
+  CreateElicitationRequest,
   methods,
   ndJsonStream,
   PROTOCOL_VERSION,
   RequestError,
   type AgentCapabilities,
   type AnyMessage,
+  type AnyNotification,
+  type AnyRequest,
   type AuthMethod,
   type AuthStatusResponse,
   type ClientContext,
+  type CompactionStatus,
   type ContentBlock,
-  type CreateElicitationRequest,
   type CreateElicitationResponse,
-  type ElicitationSchema,
   type ForkSessionResponse,
   type LoadSessionResponse,
   type NewSessionResponse,
@@ -33,7 +35,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as fs from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { isMatching, match, P } from "ts-pattern";
 import { Emitter, type Disposable, type Output } from "../shared/events.ts";
+import { asRecord } from "../shared/untyped.ts";
 import type { AgentConfig } from "./agents/config.ts";
 import { KINDS, type AgentKind, type ModelCallEvent } from "./agents/kinds.ts";
 import { agentProcessEnv, bridgeEntryPoint } from "./bridges.ts";
@@ -45,22 +49,19 @@ import { text, type ToolMeta } from "./toolMeta.ts";
  *  comment for why this needs checking at all. */
 const extractAirFailureTitle = (
   meta: { [key: string]: unknown } | null | undefined,
-): string | undefined => {
-  const jetbrains = meta?.jetbrains;
-  const air =
-    jetbrains && typeof jetbrains === "object"
-      ? (jetbrains as Record<string, unknown>).air
-      : undefined;
-  const failure =
-    air && typeof air === "object"
-      ? (air as Record<string, unknown>).sessionFailure
-      : undefined;
-  if (!failure || typeof failure !== "object") {
-    return undefined;
-  }
-  const { title, severity } = failure as Record<string, unknown>;
-  return severity === "error" && typeof title === "string" ? title : undefined;
-};
+): string | undefined =>
+  match(meta)
+    .with(
+      {
+        jetbrains: {
+          air: {
+            sessionFailure: { severity: "error", title: P.select(P.string) },
+          },
+        },
+      },
+      title => title,
+    )
+    .otherwise(() => undefined);
 
 type CompactionEvent = Extract<
   SessionUpdate,
@@ -81,7 +82,7 @@ const compactionAsToolCall = (
 ): SessionUpdate => {
   const key = `${sessionId}\0${update.compactionId}`;
   const known = compactions.get(key);
-  const compaction = known ?? { summary: "" };
+  const compaction = updateCompaction(known ?? { summary: "" }, update);
   compactions.set(key, compaction);
   const card = {
     sessionUpdate: known ? "tool_call_update" : "tool_call",
@@ -92,51 +93,70 @@ const compactionAsToolCall = (
     ...(!known && { rawInput: {} }),
     _meta: { acpcode: { toolName: "compact" } satisfies ToolMeta },
   } as const;
-  if (update.sessionUpdate === "compaction_summary_chunk") {
-    if (update.content.type === "text") {
-      compaction.summary += update.content.text;
-    }
-    // The summary so far is only sent with the next compaction update: each
-    // chunk resending all of it would grow quadratically.
-    return known
-      ? { sessionUpdate: "tool_call_update", toolCallId: update.compactionId }
-      : { ...card, status: "in_progress" };
-  }
-  // `summary` and `error` are patches: absent keeps, null clears.
-  if (update.summary !== undefined) {
-    compaction.summary = (update.summary ?? [])
-      .map(block => (block.type === "text" ? block.text : ""))
-      .join("");
-  }
-  if (update.error !== undefined) {
-    compaction.error = update.error ?? undefined;
-  }
-  const { status } = update;
-  const text =
-    status === "cancelled"
-      ? "Compaction cancelled"
-      : compaction.error
-        ? `Compaction failed: ${compaction.error}`
-        : compaction.summary;
-  return {
-    ...card,
-    // ACP tool calls can't be cancelled.
-    status:
-      status === "in_progress" || status === "completed" ? status : "failed",
-    content: text ? [{ type: "content", content: { type: "text", text } }] : [],
-  };
+
+  return match<CompactionEvent, SessionUpdate>(update)
+    .with({ sessionUpdate: "compaction_summary_chunk" }, () =>
+      // The summary so far is only sent with the next compaction update: each
+      // chunk resending all of it would grow quadratically.
+      known
+        ? { sessionUpdate: "tool_call_update", toolCallId: update.compactionId }
+        : { ...card, status: "in_progress" },
+    )
+    .with({ sessionUpdate: "compaction_update" }, ({ status }) => {
+      const text = compactionText(status, compaction);
+      return {
+        ...card,
+        // ACP tool calls can't be cancelled.
+        status: match(status)
+          .with(P.union("in_progress", "completed"), done => done)
+          .otherwise(() => "failed" as const),
+        content: text
+          ? [{ type: "content", content: { type: "text", text } }]
+          : [],
+      };
+    })
+    .exhaustive();
 };
 
 type Compaction = { summary: string; error?: string };
 
+const blockText = (block: ContentBlock): string =>
+  block.type === "text" ? block.text : "";
+
+/** What's known about a compaction after `update`. A compaction update's
+ *  `summary` and `error` are patches: absent keeps, null clears. */
+const updateCompaction = (
+  compaction: Compaction,
+  update: CompactionEvent,
+): Compaction =>
+  match(update)
+    .with({ sessionUpdate: "compaction_summary_chunk" }, ({ content }) => ({
+      ...compaction,
+      summary: compaction.summary + blockText(content),
+    }))
+    .with({ sessionUpdate: "compaction_update" }, ({ summary, error }) => ({
+      summary: summary?.map(blockText).join("") ?? compaction.summary,
+      error: error ?? compaction.error,
+    }))
+    .exhaustive();
+
+const compactionText = (
+  status: CompactionStatus,
+  { summary, error }: Compaction,
+): string =>
+  match([status, error])
+    .with(["cancelled", P._], () => "Compaction cancelled")
+    .with([P._, P.string.minLength(1)], () => `Compaction failed: ${error}`)
+    .otherwise(() => summary);
+
 /** The updates of a subagent's session that `foldSubagent` keeps. */
-const SUBAGENT_WORK = new Set([
+const SUBAGENT_WORK = P.union(
   "agent_message_chunk",
   "agent_thought_chunk",
   "tool_call",
   "tool_call_update",
   "plan",
-]);
+);
 
 /** The call that runs a subagent, from its session's id: Claude resumes a
  *  finished subagent (a background one's result arriving) in a session of
@@ -149,23 +169,19 @@ const subagentCall = (sessionId: string) =>
 const isCursorUpdate = (message: AnyMessage): boolean =>
   "method" in message &&
   message.method === methods.client.session.update &&
-  (message.params as { update?: { sessionUpdate?: unknown } } | undefined)
-    ?.update?.sessionUpdate === "cursor_update";
+  asRecord(asRecord(message.params).update).sessionUpdate === "cursor_update";
 
 /** Why a read from a cursor failed: the history changed under it. */
 export const isInvalidCursor = (err: unknown): boolean =>
-  err instanceof RequestError &&
-  (err.data as { reason?: unknown } | undefined)?.reason === "invalid_cursor";
+  err instanceof RequestError && asRecord(err.data).reason === "invalid_cursor";
 
 /** What runs a session the agent refused to write to another process: its
  *  writer guard's `thread_active_writer`. */
-export function heldBy(err: unknown): string | undefined {
-  return err instanceof RequestError &&
-    (err.data as { reason?: unknown } | undefined)?.reason ===
-      "thread_active_writer"
+export const heldBy = (err: unknown): string | undefined =>
+  err instanceof RequestError &&
+  asRecord(err.data).reason === "thread_active_writer"
     ? "another Claude Code process"
     : undefined;
-}
 
 /** claude-agent-acp runs each subagent in a session of its own (AIR's
  *  `nativeSubagentSessions`), which we fold back into its root session
@@ -178,29 +194,41 @@ export function heldBy(err: unknown): string | undefined {
 const foldSubagent = (
   message: AnyMessage,
   subagents: Map<string, string>,
+): AnyMessage | undefined =>
+  match(message)
+    .with({ method: P.string, params: { sessionId: P.string } }, message =>
+      foldSessionMessage(message, message.params as SessionParams, subagents),
+    )
+    .otherwise(() => message);
+
+type SessionParams = {
+  sessionId: string;
+  update?: Record<string, unknown>;
+  toolCall?: Record<string, unknown>;
+};
+
+const foldSessionMessage = (
+  message: AnyRequest | AnyNotification,
+  params: SessionParams,
+  subagents: Map<string, string>,
 ): AnyMessage | undefined => {
-  if (!("method" in message)) {
-    return message;
-  }
-  const params = message.params as
-    { sessionId?: unknown; update?: Record<string, unknown> } | undefined;
-  if (typeof params?.sessionId !== "string") {
-    return message;
-  }
-  const sessionId = params.sessionId;
+  const { sessionId } = params;
   const rootSessionId = subagents.get(sessionId) ?? sessionId;
-  // A subagent's subagent runs from a call of its parent's.
+  const isUpdate = message.method === methods.client.session.update;
+  const isNested = rootSessionId !== sessionId;
+  // A subagent's subagent runs from a call of its parent's; a root's own
+  // subagent (its spawn and end) has none.
   const under = (call: Record<string, unknown>, meta: ToolMeta = {}) => {
-    const parent =
-      rootSessionId === sessionId
-        ? {}
-        : { parentToolCallId: subagentCall(sessionId) };
-    const _meta = call._meta as Record<string, unknown> | undefined;
+    const _meta = asRecord(call._meta);
     return {
       ...call,
       _meta: {
         ..._meta,
-        acpcode: { ...(_meta?.acpcode as object), ...meta, ...parent },
+        acpcode: {
+          ...asRecord(_meta.acpcode),
+          ...meta,
+          ...(isNested && { parentToolCallId: subagentCall(sessionId) }),
+        },
       },
     };
   };
@@ -208,59 +236,74 @@ const foldSubagent = (
     ...message,
     params: { ...params, sessionId: rootSessionId, ...changes },
   });
-  if (message.method !== methods.client.session.update) {
-    // A permission request's call; a form needs no more.
-    const { toolCall } = params as { toolCall?: Record<string, unknown> };
-    return rootSessionId === sessionId
-      ? message
-      : folded(toolCall ? { toolCall: under(toolCall) } : {});
-  }
-  const update = params.update ?? {};
-  const spawned = text(update.subagentSessionId);
-  if (update.sessionUpdate === "subagent_spawned" && spawned) {
-    subagents.set(spawned, rootSessionId);
-    // A replayed one has only its task.
-    const prompt = text(update.prompt) ?? text(update.task);
-    return folded({
-      update: under(
+  const spawned = P.select(P.string.minLength(1));
+
+  return (
+    match({ isUpdate, isNested, update: params.update ?? {} })
+      .with(
         {
-          sessionUpdate: "tool_call",
-          toolCallId: subagentCall(spawned),
-          title: text(update.name) ?? "Subagent",
-          kind: "think",
-          status: "in_progress",
-          // VS Code Chat only shows a tool call's output when it has input.
-          rawInput: { prompt },
+          update: {
+            sessionUpdate: "subagent_spawned",
+            subagentSessionId: spawned,
+          },
         },
-        { toolName: "Agent", subagent: { prompt } },
-      ),
-    });
-  }
-  if (update.sessionUpdate === "subagent_state_update" && spawned) {
-    // Ended for good: AIR's draft sends no more of it.
-    subagents.delete(spawned);
-    const { state } = update;
-    return folded({
-      update: under(
+        (id, { update }) => {
+          subagents.set(id, rootSessionId);
+          // A replayed one has only its task.
+          const prompt = text(update.prompt) ?? text(update.task);
+          return folded({
+            update: under(
+              {
+                sessionUpdate: "tool_call",
+                toolCallId: subagentCall(id),
+                title: text(update.name) ?? "Subagent",
+                kind: "think",
+                status: "in_progress",
+                // VS Code Chat only shows a tool call's output when it has input.
+                rawInput: { prompt },
+              },
+              { toolName: "Agent", subagent: { prompt } },
+            ),
+          });
+        },
+      )
+      .with(
         {
-          sessionUpdate: "tool_call_update",
-          toolCallId: subagentCall(spawned),
-          status: state === "completed" ? "completed" : "failed",
+          update: {
+            sessionUpdate: "subagent_state_update",
+            subagentSessionId: spawned,
+          },
         },
-        state === "cancelled" || state === "disconnected"
-          ? { unfinished: state }
-          : {},
-      ),
-    });
-  }
-  if (rootSessionId === sessionId) {
-    return message;
-  }
-  // Only what it does: its settings, usage and commands aren't its root's,
-  // and a replayed one's task starts its chat already.
-  return SUBAGENT_WORK.has(String(update.sessionUpdate))
-    ? folded({ update: under(update) })
-    : undefined;
+        (id, { update }) => {
+          // Ended for good: AIR's draft sends no more of it.
+          subagents.delete(id);
+          const { state } = update;
+          return folded({
+            update: under(
+              {
+                sessionUpdate: "tool_call_update",
+                toolCallId: subagentCall(id),
+                status: state === "completed" ? "completed" : "failed",
+              },
+              state === "cancelled" || state === "disconnected"
+                ? { unfinished: state }
+                : {},
+            ),
+          });
+        },
+      )
+      .with({ isNested: false }, () => message)
+      // A permission request's call; a form needs no more.
+      .with({ isUpdate: false }, () =>
+        folded(params.toolCall ? { toolCall: under(params.toolCall) } : {}),
+      )
+      // Only what it does: its settings, usage and commands aren't its root's,
+      // and a replayed one's task starts its chat already.
+      .with({ update: { sessionUpdate: SUBAGENT_WORK } }, ({ update }) =>
+        folded({ update: under(update) }),
+      )
+      .otherwise(() => undefined)
+  );
 };
 
 export type ConnectionState = {
@@ -269,10 +312,14 @@ export type ConnectionState = {
 };
 /** `_session/list/changes`: rows that changed, and ids that are gone. */
 export interface SessionListChanges {
-  subscriptionId: string;
   sessions: SessionInfo[];
   removed: string[];
 }
+
+const isSessionListChanges = isMatching({
+  sessions: P.array({ sessionId: P.string, cwd: P.string }),
+  removed: P.array(P.string),
+});
 
 export type SessionUpdateEvent = {
   sessionId: SessionId;
@@ -321,30 +368,23 @@ export type SteeringResponse =
  *  command output and MCP tool results (or errors). Not any other `rawOutput` — Claude's
  *  repeats what its content shows, or says less (an edit's diff stays). */
 const rawOutputText = (raw: unknown): string | undefined => {
-  if (!raw || typeof raw !== "object") {
-    return undefined;
-  }
-  const {
-    formatted_output: output,
-    result,
-    error,
-  } = raw as Record<string, unknown>;
+  const { formatted_output: output, result, error } = asRecord(raw);
   if (typeof output === "string") {
     return output || undefined;
   }
-  const blocks = (result as { content?: unknown } | null | undefined)?.content;
+  const blocks = asRecord(result).content;
   const text = Array.isArray(blocks)
     ? blocks
         .flatMap(block => (typeof block?.text === "string" ? [block.text] : []))
         .join("\n")
     : "";
-  const message = (error as { message?: unknown } | null | undefined)?.message;
+  const message = asRecord(error).message;
   return text || (typeof message === "string" && message) || undefined;
 };
 
 /** A `_meta` delta's chunk: `{ data }`. */
 const deltaData = (delta: unknown): string | undefined => {
-  const data = (delta as { data?: unknown } | null | undefined)?.data;
+  const data = asRecord(delta).data;
   return typeof data === "string" ? data : undefined;
 };
 
@@ -602,7 +642,14 @@ export class AgentClient implements Disposable {
       )
       .onNotification(
         "_session/list/changes",
-        { parse: params => params as SessionListChanges },
+        {
+          parse: params => {
+            if (!isSessionListChanges(params)) {
+              throw RequestError.invalidParams(params);
+            }
+            return params;
+          },
+        },
         ctx => this.sessionListChangesEmitter.fire(ctx.params),
       )
       .onNotification(methods.client.session.update, ctx => {
@@ -629,14 +676,13 @@ export class AgentClient implements Disposable {
       // handlers in order, an await each, while answers settle at once; a
       // prompt's last update must still beat its answer.
       .onRequest(methods.client.elicitation.create, ctx => {
-        const request = ctx.params as CreateElicitationRequest & {
-          mode: "form";
-          sessionId: SessionId;
-          requestedSchema: ElicitationSchema;
-        };
+        const request = ctx.params;
         // Only forms are advertised; a request outside a session (e.g. one
         // tied to a pending `session/new`) has no chat to show it in.
-        if (request.mode !== "form" || typeof request.sessionId !== "string") {
+        if (
+          !CreateElicitationRequest.isForm(request) ||
+          !("sessionId" in request)
+        ) {
           return { action: "decline" };
         }
         return new Promise<CreateElicitationResponse>(resolve => {
@@ -732,22 +778,25 @@ export class AgentClient implements Disposable {
           `the agent bridge speaks ACP protocol v${response.protocolVersion}, ACP Code needs v${PROTOCOL_VERSION}`,
         );
       }
-      const steeringMeta = response._meta?.steering;
-      this.steeringSupported =
-        !!steeringMeta &&
-        typeof steeringMeta === "object" &&
-        (steeringMeta as { supported?: unknown }).supported === true;
+      this.steeringSupported = isMatching(
+        { steering: { supported: true } },
+        response._meta,
+      );
       this.agentCapabilities = response.agentCapabilities ?? {};
       this.promptCapabilities =
         response.agentCapabilities?.promptCapabilities ?? {};
-      const air = (
-        response._meta?.jetbrains as
-          { air?: { capabilities?: string[] } } | undefined
-      )?.air;
-      this.airCapabilities = new Set(air?.capabilities);
+      this.airCapabilities = new Set(
+        match(response._meta)
+          .with(
+            {
+              jetbrains: { air: { capabilities: P.select(P.array(P.string)) } },
+            },
+            capabilities => capabilities,
+          )
+          .otherwise(() => []),
+      );
       this.sessionReads =
-        (response._meta?.sessionRead as { supported?: unknown } | undefined)
-          ?.supported === true;
+        asRecord(response._meta?.sessionRead).supported === true;
       this.authMethods = response.authMethods ?? [];
       this.connectionStateEmitter.fire({ state: "connected" });
     } catch (err) {
