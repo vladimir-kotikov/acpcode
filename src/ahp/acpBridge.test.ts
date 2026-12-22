@@ -1,7 +1,7 @@
 // node --test src/ahp/acpBridge.test.ts
 import {
-  RequestError,
   type PermissionOption,
+  RequestError,
   type SessionInfo,
   type SessionUpdate,
   type ToolCallUpdate,
@@ -14,13 +14,11 @@ import {
   ChatInputResponseKind,
   ChatInteractivity,
   ChatSourceKind,
-  type ChatState,
   type FileEdit,
   PendingMessageKind,
   type ResponsePart,
   ResponsePartKind,
   type SessionChatSummary,
-  type SessionState,
   SessionStatus,
   type StateAction,
   ToolCallStatus,
@@ -2308,10 +2306,10 @@ const elicitationsResolved = (calls: { method: string; args: unknown[] }[]) =>
   calls.filter(c => c.method === "resolveElicitation").map(c => c.args);
 
 /** Chat answering the turn's sign-in question with `method`, or declining. */
-function answerSignIn(
+const answerSignIn = (
   t: Awaited<ReturnType<typeof withRunningTurn>>,
   method?: string,
-) {
+) => {
   const part = t.state().activeTurn?.responseParts.at(-1);
   assert.equal(part?.kind, ResponsePartKind.InputRequest);
   const { request } = part as { request: { id: string; message?: string } };
@@ -2330,7 +2328,7 @@ function answerSignIn(
     },
   } as StateAction);
   return settle();
-}
+};
 
 const signIns = (calls: { method: string; args: unknown[] }[]) =>
   calls.filter(c => c.method === "signIn").map(c => c.args[0]);
