@@ -148,10 +148,11 @@ const titleFrom = (
     child.stdin?.end(titlePrompt(prompt));
   });
 
-// ponytail: no `modelCalls`, so Codex shows no live token stats: codex-acp
-// (2.13.0) gets each request's token usage but sends only its total, as
-// `usage_update.used`, which can't be split into input and output. Add the
-// hook once codex-acp sends the request's output tokens.
+// ponytail: no `modelCalls`, so Codex shows no live token stats. codex-acp
+// 2.18.0 sends each call's tokens as a `token_usage` update once the client
+// advertises `session.tokenUsage`, but with no model, no call start and no
+// duration (so no speed, nor steering promotion at the next call), and it
+// then drops the prompt response's `usage`. Wire it up when that's enough.
 export const codex: AgentKind = {
   label: "Codex",
   description: "Spawns @agentclientprotocol/codex-acp",

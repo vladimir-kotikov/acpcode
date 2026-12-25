@@ -517,8 +517,8 @@ const MODEL_CALL_META = "vscode.modelCall";
  *  both bundled ones count every prompt token in the total. */
 const turnUsage = (usage: Usage, totals?: ModelTotals[]): UsageInfo => ({
   ...(totals && { _meta: { turnTokenTotals: totals } }),
-  inputTokens: Math.max(0, usage.totalTokens - usage.outputTokens),
-  outputTokens: usage.outputTokens,
+  inputTokens: Math.max(0, usage.totalTokens - (usage.outputTokens ?? 0)),
+  outputTokens: usage.outputTokens ?? 0,
   ...(typeof usage.cachedReadTokens === "number"
     ? { cacheReadTokens: usage.cachedReadTokens }
     : {}),

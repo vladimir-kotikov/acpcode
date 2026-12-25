@@ -20,6 +20,7 @@ import {
   type NewSessionResponse,
   type PermissionOption,
   type PromptCapabilities,
+  type PromptResponse,
   type RequestPermissionResponse,
   type SessionConfigOption,
   type SessionConfigValueId,
@@ -1291,10 +1292,14 @@ export class AgentClient implements Disposable {
     usage?: Usage;
   }> {
     const blocks = await this.buildContentBlocks(text, attachments);
-    const response = await this.requireAgent().request(
-      methods.agent.session.prompt,
-      { sessionId, prompt: blocks },
-    );
+    // ponytail: SDK 2.16 dropped `usage` from the type (deprecated for
+    // `token_usage` updates) but passes it through; the bridges still send
+    // it while the client doesn't advertise `session.tokenUsage`.
+    const response: PromptResponse & { usage?: Usage | null } =
+      await this.requireAgent().request(methods.agent.session.prompt, {
+        sessionId,
+        prompt: blocks,
+      });
     return {
       stopReason: response.stopReason as StopReason,
       failureTitle: extractAirFailureTitle(response._meta),
