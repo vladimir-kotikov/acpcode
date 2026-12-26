@@ -1,4 +1,4 @@
-.PHONY: prod install lint deps
+.PHONY: prod install lint deps clean
 STAGE := build/vsix
 
 deps:
@@ -18,3 +18,6 @@ prod: deps lint
 
 install:
 	code --install-extension acpcode.vsix --force
+
+clean:
+	rm -rf build dist *.vsix
