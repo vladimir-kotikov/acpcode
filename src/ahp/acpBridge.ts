@@ -172,6 +172,9 @@ interface Lane {
   /** A subagent's chat's entry in its session's catalog, kept for a
    *  session made after it, e.g. once a load has replayed it. */
   summary?: ChatSummary;
+  /** Set on a subagent's chat: the report it handed back last, which its
+   *  call's end, carrying none, shows once it ran in the background. */
+  report?: string;
 }
 
 /** A form asked in a turn: the agent's, or one of this host's own, which
@@ -261,6 +264,8 @@ interface Binding extends Lane {
   /** The running turn is one the agent started on its own (see
    *  `startAgentTurn`). */
   agentTurn?: boolean;
+  /** That turn waits out the subagents a prompt left running. */
+  waitingTurn?: boolean;
   /** Token totals per model of a turn's finished model calls so far. */
   modelTotals?: { turnId: string; byModel: Map<string, ModelTotals> };
   /** The running turn's unanswered forms, by input request id. */
@@ -540,6 +545,13 @@ const oldestPending = (
 /** The subagent chats with a turn running: their subagent works. */
 const liveSubagents = (binding: Binding): Lane[] =>
   [...(binding.subagents?.values() ?? [])].filter(lane => lane.turnId);
+
+/** The agent asks the user something, or a call of turn `turnId` runs. */
+const openInTurn = (binding: Binding, turnId: string | undefined): boolean =>
+  !!binding.inputs?.size ||
+  [...binding.toolCalls.values()].some(
+    call => call.turnId === turnId && call.phase !== "done",
+  );
 
 /** The updates that are the agent's work, which a turn shows. */
 const AGENT_WORK = new Set<SessionUpdate["sessionUpdate"]>([
@@ -3091,6 +3103,7 @@ export class AcpAgentHost implements Disposable {
       ended === ActionType.ChatTurnCancelled && !failed && !!binding.turnId;
     binding.turnId = undefined;
     binding.agentTurn = false;
+    binding.waitingTurn = false;
     binding.idle?.();
     const runsOn = ended === ActionType.ChatTurnComplete && !failed;
     liveSubagents(binding)
@@ -3196,6 +3209,7 @@ export class AcpAgentHost implements Disposable {
       : undefined;
     const laneTurn = randomUUID();
     this.beginTurn(lane, laneTurn);
+    lane.report = undefined; // a resumed one's earlier task's
     this.server.dispatch(lane.chatUri, {
       type: ActionType.ChatTurnStarted,
       turnId: laneTurn,
@@ -3318,6 +3332,68 @@ export class AcpAgentHost implements Disposable {
     }
   }
 
+  /** A background subagent answered: Chat shows its answer in a turn the
+   *  agent's reply to it continues, the one running or one of the agent's
+   *  own. Not in a chat something else runs, whose turns are its own. */
+  private showBackgroundAnswer(
+    binding: Binding,
+    lane: Lane,
+    tracking: ToolCallTracking,
+    update: ToolCallUpdate,
+    failed: boolean,
+  ): void {
+    if (binding.owner) {
+      return;
+    }
+    const { title } = tracking;
+    // The turn that waited for it, with nothing of it open: the answer and
+    // the agent's reply get a turn of their own. Any other takes it, so a
+    // reply to another one isn't cut.
+    if (binding.waitingTurn && !openInTurn(binding, binding.turnId)) {
+      this.endTurn(binding, ActionType.ChatTurnComplete);
+    }
+    const turnId =
+      binding.turnId ?? this.startAgentTurn(binding, `Message from ${title}`);
+    if (!turnId) {
+      return;
+    }
+    const toolCallId = randomUUID();
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatToolCallStart,
+      turnId,
+      toolCallId,
+      toolName: "subagent",
+      displayName: title,
+    });
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatToolCallReady,
+      turnId,
+      toolCallId,
+      invocationMessage: title,
+      confirmed: ToolCallConfirmationReason.NotNeeded,
+    });
+    // Claude's subagent ends with no content: its answer is its report.
+    const answer =
+      this.toolContent(binding, tracking, update.content) ??
+      (lane.report
+        ? [{ type: ToolResultContentType.Text as const, text: lane.report }]
+        : []);
+    this.server.dispatch(binding.chatUri, {
+      type: ActionType.ChatToolCallComplete,
+      turnId,
+      toolCallId,
+      ...cardMeta(tracking),
+      result: {
+        success: !failed,
+        pastTenseMessage: title,
+        content: [...answer, this.subagentLink(lane, tracking)],
+        ...(failed && {
+          error: { message: failureText(tracking, update) ?? title },
+        }),
+      },
+    });
+  }
+
   /** The agent resumed a subagent whose call is over, e.g. to give it a
    *  background command's result: its chat runs a turn of the new task, and
    *  it's background work again. */
@@ -3364,6 +3440,7 @@ export class AcpAgentHost implements Disposable {
     const turnId = randomUUID();
     this.beginTurn(binding, turnId);
     binding.agentTurn = true;
+    binding.waitingTurn = text === SUBAGENTS_TURN_TEXT;
     this.server.dispatch(binding.chatUri, {
       type: ActionType.ChatTurnStarted,
       turnId,
@@ -3377,10 +3454,7 @@ export class AcpAgentHost implements Disposable {
     // no message waiting, a subagent does.
     const busy = () =>
       binding.turnId === turnId &&
-      (!!binding.inputs?.size ||
-        [...binding.toolCalls.values()].some(
-          call => call.turnId === turnId && call.phase !== "done",
-        ) ||
+      (openInTurn(binding, turnId) ||
         (!!liveSubagents(binding).length &&
           !this.server.chatState(binding.chatUri)?.queuedMessages?.length));
     const done = (): Promise<void> =>
@@ -3849,10 +3923,22 @@ export class AcpAgentHost implements Disposable {
       ? ActionType.ChatTurnCancelled
       : ActionType.ChatTurnComplete;
     const failed = update.status === "failed" && !unfinished;
-    if (tracking?.phase === "done" && spawned?.turnId && ended) {
+    if (
+      tracking?.phase === "done" &&
+      spawned &&
+      (spawned.turnId || tracking.background) &&
+      ended
+    ) {
       // Its card is over (in the background, or its chat ran on, e.g. after
-      // a truncation): only its chat shows the end.
+      // a truncation): only its chat shows the end, and the chat a
+      // background one's answer. Its hand-back may have ended its chat's
+      // turn already.
+      const showAnswer =
+        tracking.background && !unfinished && !binding.replaying;
       this.endBackground(binding, spawned, subagentEnd, failed);
+      if (showAnswer) {
+        this.showBackgroundAnswer(binding, spawned, tracking, update, failed);
+      }
       this.idle(binding);
       return;
     }
@@ -3933,6 +4019,7 @@ export class AcpAgentHost implements Disposable {
     // Only a subagent's chat shows its report.
     if (report && lane.spawnedBy && !tracking.handback?.reported) {
       tracking.handback = { reported: true };
+      lane.report = report;
       lane.markdownPartId = undefined;
       lane.reasoningPartId = undefined;
       this.appendText(lane, turnId, true, report);
