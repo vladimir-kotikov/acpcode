@@ -3453,6 +3453,121 @@ test("what the agent does after its prompt returned is a turn of its own, until 
   assert.equal(t.state().activeTurn?.message.text, "thanks");
 });
 
+test("a background subagent's answer runs through the agent's reply, pauses too, until its running row turns idle", async () => {
+  const t = await withSubagent();
+  t.host.idleWaitMs = 20;
+  t.endPrompt();
+  await settle();
+  const waiting = t.state().activeTurn?.id;
+  const pause = () => new Promise(resolve => setTimeout(resolve, 60));
+  const chunk = (text: string) =>
+    t.replay("draft", {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text },
+    });
+  t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  const answer = t.state().activeTurn?.id;
+  await pause(); // the first token
+  chunk("X is in a.ts. ");
+  await pause(); // thinking, unseen
+  chunk("It's used by b.ts.");
+  await pause();
+  const beforeIdle = t.state().activeTurn?.id;
+  t.listChanged({ sessions: [indexedRow("draft", { state: "idle" })] });
+
+  await waitFor(() => !t.state().activeTurn, 500);
+  assert.notEqual(answer, waiting);
+  assert.equal(beforeIdle, answer);
+  assert.deepEqual(
+    t
+      .state()
+      .turns.at(-1)
+      ?.responseParts.map(p =>
+        p.kind === ResponsePartKind.Markdown ? p.content : p.kind,
+      ),
+    [ResponsePartKind.ToolCall, "X is in a.ts. It's used by b.ts."],
+  );
+});
+
+test("with no row to end it, the agent's reply to a background subagent runs on while it streams, until a quiet spell", async () => {
+  const t = await withSubagent();
+  t.host.idleWaitMs = 20;
+  t.endPrompt();
+  await settle();
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  const answer = t.state().activeTurn?.id;
+  for (const text of ["X ", "is ", "in ", "a.ts", "."]) {
+    await tick();
+    t.replay("draft", {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text },
+    });
+  }
+  const afterStreaming = t.state().activeTurn?.id;
+
+  await waitFor(() => !t.state().activeTurn, 500);
+  assert.equal(afterStreaming, answer);
+  assert.equal(t.state().turns.at(-1)?.id, answer);
+});
+
+test("the last background subagent's answer, in a turn still at work, leaves its end to the running row", async () => {
+  const t = await withSubagent();
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "a2",
+    title: "Find the tests",
+    kind: "think",
+    status: "in_progress",
+    _meta: {
+      acpcode: { toolName: "Agent", subagent: { prompt: "Look for Y" } },
+    },
+  });
+  t.host.idleWaitMs = 20;
+  t.endPrompt();
+  await settle();
+  t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
+  const end = (toolCallId: string) =>
+    t.replay("draft", {
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status: "completed",
+    });
+
+  end("a1");
+  const answer = t.state().activeTurn?.id;
+  t.replay("draft", {
+    sessionUpdate: "tool_call",
+    toolCallId: "e1",
+    title: "Run the tests",
+    kind: "execute",
+    status: "in_progress",
+  });
+  end("a2"); // its card goes to the turn at work
+  end("e1");
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const beforeIdle = t.state().activeTurn?.id;
+  t.listChanged({ sessions: [indexedRow("draft", { state: "idle" })] });
+
+  await waitFor(() => !t.state().activeTurn, 500);
+  assert.equal(beforeIdle, answer);
+  assert.deepEqual(
+    t.toolCallsOf(t.state().turns.at(-1)!).map(c => c.displayName),
+    ["Find the config", "Run the tests", "Find the tests"],
+  );
+});
+
 test("another background subagent's answer, while the agent replies to one, joins that reply's turn", async () => {
   const t = await withSubagent();
   t.replay("draft", {
@@ -3492,6 +3607,28 @@ test("another background subagent's answer, while the agent replies to one, join
     ),
     [ResponsePartKind.ToolCall, "X is in a.ts.", ResponsePartKind.ToolCall],
   );
+});
+
+test("a turn its running row ends still ends after a long quiet spell, should the row never turn idle", async () => {
+  const t = await withSubagent();
+  t.host.idleWaitMs = 20;
+  t.host.rowWaitMs = 100;
+  t.endPrompt();
+  await settle();
+  t.listChanged({ sessions: [indexedRow("draft", { state: "running" })] });
+
+  t.replay("draft", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "a1",
+    status: "completed",
+  });
+  const answer = t.state().activeTurn?.id;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const pastShortSpell = t.state().activeTurn?.id;
+
+  await waitFor(() => !t.state().activeTurn, 500);
+  assert.equal(pastShortSpell, answer);
+  assert.equal(t.state().turns.at(-1)?.id, answer);
 });
 
 test("a prompt that leaves subagents running hands over to a turn that waits for them, through quiet spells, until they're done", async () => {

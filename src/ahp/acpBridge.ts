@@ -232,6 +232,8 @@ interface Binding extends Lane {
   idle?: () => void;
   /** Ends it if no row comes: one that does says how long to wait. */
   idleTimer?: NodeJS.Timeout;
+  /** Its session's row last said it runs. */
+  rowRunning?: boolean;
   closing?: Promise<void>;
   /** The directory set changed during a turn; applied when it ends. */
   directoriesDirty?: boolean;
@@ -546,6 +548,12 @@ const oldestPending = (
 const liveSubagents = (binding: Binding): Lane[] =>
   [...(binding.subagents?.values() ?? [])].filter(lane => lane.turnId);
 
+/** Its row runs with no subagent left: it turns idle at the turn's end
+ *  (Claude's, once its reply to one is over). Claude's row runs as long as
+ *  its background subagents do, which says nothing of the turn. */
+const rowEnds = (binding: Binding): boolean =>
+  !!binding.rowRunning && !liveSubagents(binding).length;
+
 /** The agent asks the user something, or a call of turn `turnId` runs. */
 const openInTurn = (binding: Binding, turnId: string | undefined): boolean =>
   !!binding.inputs?.size ||
@@ -700,6 +708,9 @@ export class AcpAgentHost implements Disposable {
   loadTimeoutMs = 60_000;
   /** How long `untilIdle` waits at most. */
   idleWaitMs = 3_000;
+  /** How long it waits for a row that ends the turn (see `rowEnds`)
+   *  without any of the agent's work, in case it never turns idle. */
+  rowWaitMs = 30_000;
   /** How often a chat follows its session while its owner runs a turn. */
   followMs = 1_500;
   /** Listings run to restore the sessions Chat resubscribes to, by agent. */
@@ -1080,6 +1091,12 @@ export class AcpAgentHost implements Disposable {
               this.watchedLists.delete(key);
             }
           });
+          // Its rows are gone with them, until the next listing.
+          this.byAcpSession.forEach((live, key) => {
+            if (key.startsWith(`${agentName}\0`)) {
+              live.rowRunning = undefined;
+            }
+          });
         }
       });
       client.onPermissionRequest(request => {
@@ -1414,11 +1431,12 @@ export class AcpAgentHost implements Disposable {
       const live = this.byAcpSession.get(`${agent.name}\0${info.sessionId}`);
       // A row without its state (no session index) says nothing.
       const { state } = asJetbrainsAirMeta(info._meta);
+      if (live && state !== undefined) {
+        live.rowRunning = state === "running";
+      }
       if (state === "running") {
-        // Claude's row runs as long as its background subagents do: that
-        // says nothing of the turn.
-        if (live && !liveSubagents(live).length) {
-          clearTimeout(live.idleTimer);
+        if (live) {
+          this.waitOnRow(live);
         }
       } else if (state !== undefined) {
         live?.idle?.();
@@ -3188,15 +3206,17 @@ export class AcpAgentHost implements Disposable {
     );
   }
 
-  /** The agent is still at work in a turn it started: with background
-   *  subagents its row runs on regardless, so the turn's end is checked
-   *  after a quiet spell (see `startAgentTurn`). */
+  /** The agent is still at work in a turn it started: the turn ends after
+   *  a quiet spell, a long one when its row ends it (see `rowEnds`). */
   private stillWorking(binding: Binding): void {
-    if (!binding.idle || !this.idleWaitMs || !liveSubagents(binding).length) {
+    if (!binding.idle) {
       return;
     }
     clearTimeout(binding.idleTimer);
-    binding.idleTimer = setTimeout(binding.idle, this.idleWaitMs).unref();
+    binding.idleTimer = setTimeout(
+      binding.idle,
+      rowEnds(binding) ? this.rowWaitMs : this.idleWaitMs,
+    ).unref();
   }
 
   /** The running turn of a subagent's chat, started if there's none. */
@@ -3466,7 +3486,16 @@ export class AcpAgentHost implements Disposable {
       this.runPending(binding);
       this.idle(binding);
     });
+    this.waitOnRow(binding);
     return turnId;
+  }
+
+  /** A short quiet spell would cut short a turn its row ends: the wait
+   *  is the long one then. */
+  private waitOnRow(binding: Binding): void {
+    if (rowEnds(binding)) {
+      this.stillWorking(binding);
+    }
   }
 
   /** Chat reads a subagent's state off its chat's catalog entry. */
@@ -3939,6 +3968,7 @@ export class AcpAgentHost implements Disposable {
       if (showAnswer) {
         this.showBackgroundAnswer(binding, spawned, tracking, update, failed);
       }
+      this.waitOnRow(binding); // its last subagent may have ended
       this.idle(binding);
       return;
     }
