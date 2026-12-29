@@ -8,6 +8,7 @@ import {
   type ElicitationRequestEvent,
   heldBy,
   isInvalidCursor,
+  rewindCursorOf,
   normalizeToolCallOutput,
   type SteeringResponse,
 } from "./agentClient.ts";
@@ -1590,4 +1591,100 @@ test("an agent that doesn't offer session reads says so", async t => {
   );
 
   assert.equal(client.canReadSessions(), false);
+});
+
+test("only the cursors a rewind can go back to reach the host, and a rewind answers why the agent refused", async t => {
+  const entryPoint = fakeAgent(
+    t,
+    (message, send) => {
+      const update = (sessionId: string, update: object) =>
+        send({ method: "session/update", params: { sessionId, update } });
+      if (message.method === "session/prompt") {
+        update("s1", {
+          sessionUpdate: "cursor_update",
+          cursorId: "end",
+          capabilities: { fork: {} },
+        });
+        update("s1", {
+          sessionUpdate: "subagent_spawned",
+          subagentSessionId: "c1",
+          name: "Run c1",
+          prompt: "Look for X",
+        });
+        update("c1", {
+          sessionUpdate: "cursor_update",
+          cursorId: "in-subagent",
+          capabilities: { fork: {}, rewind: {} },
+        });
+        update("s1", {
+          sessionUpdate: "cursor_update",
+          cursorId: "before-prompt",
+          capabilities: { fork: {}, rewind: {} },
+        });
+        send({ id: message.id, result: { stopReason: "end_turn" } });
+      } else if (message.method === "_session/rewind") {
+        send({
+          id: message.id,
+          result:
+            message.params.cursorId === "before-prompt"
+              ? { rewound: true }
+              : { rewound: false, reason: "busy" },
+        });
+      }
+    },
+    {},
+    { _meta: { jetbrains: { air: { capabilities: ["sessionRewind"] } } } },
+  );
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  const cursors: string[] = [];
+  client.onSessionUpdate(({ update }) => {
+    const cursorId = rewindCursorOf(update);
+    if (cursorId) {
+      cursors.push(cursorId);
+    }
+  });
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    entryPoint,
+  );
+
+  await client.prompt("s1", "hi");
+  const rewound = await client.rewindSession("s1", "before-prompt");
+  const refused = await client.rewindSession("s1", "end");
+
+  assert.deepEqual(cursors, ["before-prompt"]);
+  assert.equal(rewound, undefined);
+  assert.equal(refused, "busy");
+});
+
+test("an agent without AIR's session rewind is never asked to rewind", async t => {
+  const client = new AgentClient("/", {
+    append: () => undefined,
+    appendLine: () => undefined,
+    dispose: () => undefined,
+  });
+  t.after(() => client.dispose());
+  await client.connect(
+    {
+      name: "fake",
+      kind: "claude",
+      env: { CLAUDE_CODE_EXECUTABLE: "/bin/false" },
+    },
+    fakeAgent(t, (message, send) => {
+      if (message.method === "_session/rewind") {
+        send({ id: message.id, result: { rewound: true } });
+      }
+    }),
+  );
+
+  assert.equal(await client.rewindSession("s1", "c"), "unsupported");
 });

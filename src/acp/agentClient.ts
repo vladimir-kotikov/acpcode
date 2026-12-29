@@ -165,12 +165,46 @@ const SUBAGENT_WORK = P.union(
 const subagentCall = (sessionId: string) =>
   sessionId.replace(/:generation:\d+$/, "");
 
-/** An announcement of a session cursor: we only use `readSession`'s, which
- *  its answer carries. */
+/** An announcement of a session cursor. We keep only the ones a rewind can
+ *  go back to (`rewindCursorOf`); `readSession`'s comes in its answer. */
 const isCursorUpdate = (message: AnyMessage): boolean =>
   "method" in message &&
   message.method === methods.client.session.update &&
   asRecord(asRecord(message.params).update).sessionUpdate === "cursor_update";
+
+/** A cursor a rewind can go back to, as the SDK lets it through: its v1
+ *  schema has no `rewind` capability and would drop it, so it rides in
+ *  `_meta.acpcode` instead. A subagent's cursors aren't its root's. */
+const asRewindCursor = (
+  message: AnyMessage,
+  subagents: Map<string, string>,
+): AnyMessage | undefined => {
+  const params = asRecord("params" in message ? message.params : undefined);
+  const update = asRecord(params.update);
+  return typeof params.sessionId === "string" &&
+    !subagents.has(params.sessionId) &&
+    typeof update.cursorId === "string" &&
+    asRecord(update.capabilities).rewind
+    ? {
+        ...message,
+        params: {
+          ...params,
+          update: {
+            sessionUpdate: "cursor_update",
+            cursorId: update.cursorId,
+            _meta: { acpcode: { rewind: true } },
+          },
+        },
+      }
+    : undefined;
+};
+
+/** The id of a cursor `rewindSession` takes, from its announcement. */
+export const rewindCursorOf = (update: SessionUpdate): string | undefined =>
+  update.sessionUpdate === "cursor_update" &&
+  asRecord(update._meta?.acpcode).rewind === true
+    ? update.cursorId
+    : undefined;
 
 /** Why a read from a cursor failed: the history changed under it. */
 export const isInvalidCursor = (err: unknown): boolean =>
@@ -609,8 +643,10 @@ export class AgentClient implements Disposable {
       readable: raw.readable.pipeThrough(
         new TransformStream<AnyMessage, AnyMessage>({
           transform: (message, out) => {
-            const folded = foldSubagent(message, this.subagents);
-            if (folded && !isCursorUpdate(folded)) {
+            const folded = isCursorUpdate(message)
+              ? asRewindCursor(message, this.subagents)
+              : foldSubagent(message, this.subagents);
+            if (folded) {
               out.enqueue(folded);
             }
           },
@@ -734,7 +770,7 @@ export class AgentClient implements Disposable {
         // attempt 2 of 10") instead of sending it as a session_info_update.
         clientCapabilities: {
           // See `compactionAsToolCall`. `cursors` gets `readSession` its
-          // cursor; their `cursor_update`s are dropped (see `connect`).
+          // cursor, and the cursors `rewindSession` takes (see `connect`).
           session: { compaction: {}, cursors: {} },
           // We rerun the bridge with the method's args (see `signIn`).
           auth: { terminal: true },
@@ -757,6 +793,9 @@ export class AgentClient implements Disposable {
                 // sessionWriterGuard: a load, resume or prompt of a session
                 // another Claude process holds is refused (see `heldBy`),
                 // rather than making a second writer of its transcript.
+                // sessionRewind: `_session/rewind` cuts the session's history
+                // back to a cursor (see `rewindSession`). v1 has no
+                // `session/rewind` since SDK 2.16; both bridges take this.
                 capabilities: [
                   "sessionFailure",
                   "sessionIndex",
@@ -764,6 +803,7 @@ export class AgentClient implements Disposable {
                   "nativeSubagentSessions",
                   "backgroundSubagents",
                   "sessionWriterGuard",
+                  "sessionRewind",
                 ],
               },
             },
@@ -1133,6 +1173,26 @@ export class AgentClient implements Disposable {
 
   canReadSessions(): boolean {
     return this.sessionReads;
+  }
+
+  /** Cuts a session's history back to `cursorId` (from `rewindCursorOf`):
+   *  the user message after it and everything since are gone, in the same
+   *  session. Answers why the agent left the history as it was (`busy`,
+   *  `backgroundWork`, ...), if it did. Sends nothing to replay. */
+  rewindSession(
+    sessionId: SessionId,
+    cursorId: string,
+  ): Promise<string | undefined> {
+    return this.airCapabilities.has("sessionRewind")
+      ? this.requireAgent()
+          .request<{ rewound?: boolean; reason?: string }>("_session/rewind", {
+            sessionId,
+            cursorId,
+          })
+          .then(({ rewound, reason }) =>
+            rewound ? undefined : (reason ?? "refused"),
+          )
+      : Promise.resolve("unsupported");
   }
 
   /** Replays a session's history without loading it, as `loadSession` would:

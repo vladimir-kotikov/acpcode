@@ -53,11 +53,13 @@ import { diffLines } from "diff";
 import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   describeError,
   heldBy,
   isInvalidCursor,
+  rewindCursorOf,
   type AgentClient,
   type Attachment,
   type ElicitationRequestEvent,
@@ -255,6 +257,12 @@ interface Binding extends Lane {
   prompted?: boolean;
   /** The prompt this host is running. */
   run?: Run;
+  /** The cursor before each turn's user message that a rewind can go back
+   *  to, keyed by the turn before it ("" for none): the turn a truncation
+   *  keeps up to. */
+  rewindCursors?: Map<string, { turnId: string; cursorId: string }>;
+  /** Settles once a truncation's rewind is through: the next prompt waits. */
+  rewinding?: Promise<void>;
   /** A steering message is on its way to the agent. */
   steering?: boolean;
   /** A turn completed while a steering message was on its way: the pending
@@ -713,6 +721,9 @@ export class AcpAgentHost implements Disposable {
   rowWaitMs = 30_000;
   /** How often a chat follows its session while its owner runs a turn. */
   followMs = 1_500;
+  /** How long a rewind the agent refused as busy waits before trying again:
+   *  `_session/rewind` doesn't wait for Claude to stop after a cancel. */
+  rewindRetryMs = 250;
   /** Listings run to restore the sessions Chat resubscribes to, by agent. */
   private readonly restoring = new Map<string, Promise<void>>();
   private readonly unrestorable = new Set<string>();
@@ -2158,6 +2169,7 @@ export class AcpAgentHost implements Disposable {
         });
       }
       binding.replaying = true;
+      binding.rewindCursors = undefined; // the replay announces them again
       let held: string | undefined;
       try {
         // claude-agent-acp never answers when the Claude process it resumes
@@ -2671,9 +2683,8 @@ export class AcpAgentHost implements Disposable {
       }
       case ActionType.ChatTurnCancelled:
       // Drops a running turn too: editing a request truncates the chat back
-      // to before it, then starts a turn of the edit.
-      // ponytail: the agent keeps the dropped turns in its history; ACP has
-      // no way to truncate it.
+      // to before it, then starts a turn of the edit. The agent's history is
+      // cut back to match (see `rewind`).
       case ActionType.ChatTruncated:
         if (
           action.type === ActionType.ChatTurnCancelled &&
@@ -2685,6 +2696,9 @@ export class AcpAgentHost implements Disposable {
           this.pool.get(binding.agent.name)?.cancelPrompt(binding.sessionId);
         }
         this.clearTurn(binding);
+        if (action.type === ActionType.ChatTruncated) {
+          this.rewind(binding, action.turnId);
+        }
         return;
       case ActionType.ChatInputCompleted: {
         const pending = binding.inputs?.get(action.requestId);
@@ -2762,8 +2776,10 @@ export class AcpAgentHost implements Disposable {
       this.setTitle(binding, firstPrompt.slice(0, TITLE_FROM_PROMPT_LENGTH));
     }
     try {
-      // A cancelled prompt ends before the agent takes the next one.
+      // A cancelled prompt ends before the agent takes the next one, and a
+      // truncation's rewind before it runs on the cut history.
       await previous?.settled;
+      await binding.rewinding;
       const send = () =>
         this.whenReady(binding)
           .then(() => this.applyModelSelection(binding, message))
@@ -3528,6 +3544,85 @@ export class AcpAgentHost implements Disposable {
     });
   }
 
+  /** A cursor the agent announced once it took a user message in: live,
+   *  while our prompt of it runs; in a replay, after the message's chunks.
+   *  It belongs to that turn, so a truncation keeping the turn before it
+   *  rewinds to it. The first one per turn: a steering message gets a
+   *  cursor of its own while its turn is still the one it was sent in.
+   *  ponytail: so a steered turn can't be rewound to; it'd need the cursor
+   *  moved over when `promoteSteered` splits the turn. */
+  private rememberRewindCursor(binding: Binding, cursorId: string): void {
+    if (binding.replaying) {
+      this.flushReplayedUserMessage(binding);
+    }
+    const turnId = binding.replaying
+      ? binding.turnId
+      : binding.run?.prompting
+        ? binding.run.turnId
+        : undefined;
+    if (!turnId || binding.turnId !== turnId) {
+      return;
+    }
+    const before =
+      this.server.chatState(binding.chatUri)?.turns.at(-1)?.id ?? "";
+    binding.rewindCursors ??= new Map();
+    if (binding.rewindCursors.get(before)?.turnId !== turnId) {
+      binding.rewindCursors.set(before, { turnId, cursorId });
+    }
+  }
+
+  /** Cuts the agent's history back to the chat's after a truncation that
+   *  kept the turns up to `kept`, once the cancelled prompt is over. Where
+   *  there's no cursor to go back to (the first turn has none, nor a steered
+   *  one) or the agent refuses (e.g. background work runs), it keeps the
+   *  dropped turns, as before rewinds. */
+  private rewind(binding: Binding, kept: string | undefined): void {
+    const shown = new Set(
+      this.server.chatState(binding.chatUri)?.turns.map(turn => turn.id),
+    );
+    const point = binding.rewindCursors?.get(kept ?? "");
+    // The dropped turns' cursors go, and the one rewound to.
+    binding.rewindCursors?.forEach((_, before) => {
+      if (before === (kept ?? "") || (before && !shown.has(before))) {
+        binding.rewindCursors!.delete(before);
+      }
+    });
+    const sessionId = binding.sessionId;
+    if (!point || !sessionId) {
+      if (sessionId) {
+        this.output.appendLine(
+          `[rewind] ${sessionId}: no cursor to go back to; the agent keeps the dropped turns`,
+        );
+      }
+      return;
+    }
+    // ponytail: a fixed number of tries; waiting on the session's row going
+    // idle would be exact, but rows are what turns wait on.
+    const attempt = (client: AgentClient, tries: number) =>
+      client
+        .rewindSession(sessionId, point.cursorId)
+        .then((refused): Promise<string | undefined> | string | undefined =>
+          refused === "busy" && tries > 1
+            ? delay(this.rewindRetryMs).then(() => attempt(client, tries - 1))
+            : refused,
+        );
+    binding.rewinding = Promise.all([binding.run?.settled, binding.rewinding])
+      .then(() => this.connect(binding))
+      .then(client => attempt(client, 8))
+      .then(refused => {
+        if (refused) {
+          this.output.appendLine(
+            `[rewind] ${sessionId}: the agent refused (${refused}); it keeps the dropped turns`,
+          );
+        }
+      })
+      .catch((err: unknown) => {
+        this.output.appendLine(
+          `[rewind] ${sessionId}: ${describeError(err)}; the agent keeps the dropped turns`,
+        );
+      });
+  }
+
   /** During history replay a turn's user message can arrive as several
    *  chunks, so the turn is only started once something else follows it. */
   private flushReplayedUserMessage(binding: Binding): void {
@@ -3596,6 +3691,11 @@ export class AcpAgentHost implements Disposable {
   }
 
   private onSessionUpdate(binding: Binding, update: SessionUpdate): void {
+    const cursorId = rewindCursorOf(update);
+    if (cursorId) {
+      this.rememberRewindCursor(binding, cursorId);
+      return;
+    }
     if (update.sessionUpdate === "user_message_chunk") {
       // Outside replay this is `AgentClient.prompt()` echoing our own prompt
       // — the turn already exists.

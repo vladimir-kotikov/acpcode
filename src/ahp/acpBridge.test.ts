@@ -80,6 +80,7 @@ const setup = (
     canRead = true,
     filterByWorkspace = false,
     folders = ["/w"],
+    rewindRefusals = [],
   }: {
     indexed?: boolean;
     /** The agent's env: a fake `claude` and its config dir. */
@@ -113,6 +114,8 @@ const setup = (
     canRead?: boolean;
     filterByWorkspace?: boolean;
     folders?: string[];
+    /** Why the agent refuses each rewind, in turn; then it rewinds. */
+    rewindRefusals?: string[];
   } = {},
 ) => {
   const theAgent = {
@@ -295,6 +298,10 @@ const setup = (
     cancelPrompt: (...args: unknown[]) => {
       calls.push({ method: "cancelPrompt", args });
     },
+    rewindSession: (...args: unknown[]) => {
+      calls.push({ method: "rewindSession", args });
+      return Promise.resolve(rewindRefusals.shift());
+    },
     canCloseSessions: () => closable,
     closeSession: (...args: unknown[]) => {
       calls.push({ method: "closeSession", args });
@@ -338,6 +345,7 @@ const setup = (
   );
   // Turns end as their prompt does, unless a test waits for the row.
   host.idleWaitMs = 0;
+  host.rewindRetryMs = 0;
   const notified: { method: string; params: Record<string, unknown> }[] = [];
   host.server.notify = (method, params) =>
     notified.push({ method, params: params as Record<string, unknown> });
@@ -1580,6 +1588,203 @@ test("editing a request during its turn cancels it, and the edit waits for that"
   assert.deepEqual(t.prompted(), ["first", "edited"]);
   assert.equal(t.state().activeTurn?.id, "t2");
   assert.deepEqual(t.state().turns, []);
+});
+
+/** The agent's announcement of the cursor before a user message, which a
+ *  rewind can go back to (as `AgentClient` passes it on). */
+const rewindCursor = (cursorId: string): SessionUpdate => ({
+  sessionUpdate: "cursor_update",
+  cursorId,
+  _meta: { acpcode: { rewind: true } },
+});
+
+/** `withRunningTurn`, with `t1` ("first") done and `t2` ("second") done,
+ *  the agent having announced `cursor` once it took "second" in. */
+const withTwoTurns = async (options: Parameters<typeof setup>[1] = {}) => {
+  const t = await withRunningTurn(options);
+  t.endPrompt();
+  await settle();
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t2",
+    startedAt: new Date().toISOString(),
+    message: { text: "second" },
+  } as StateAction);
+  await settle();
+  t.replay("draft", rewindCursor("before-second"));
+  t.endPrompt();
+  await settle();
+  return t;
+};
+
+/** Chat's edit of the request after `kept`: truncate, then the edit. */
+const editAfter = (
+  t: Awaited<ReturnType<typeof withRunningTurn>>,
+  kept: string | undefined,
+  text: string,
+) => {
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTruncated,
+    turnId: kept,
+  } as StateAction);
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t3",
+    startedAt: new Date().toISOString(),
+    message: { text },
+  } as StateAction);
+};
+
+const rewindsAndPrompts = (calls: { method: string; args: unknown[] }[]) =>
+  calls
+    .filter(c => c.method === "rewindSession" || c.method === "prompt")
+    .map(c => [c.method, c.args[1]]);
+
+test("editing a request rewinds the agent to before it, then runs the edit", async () => {
+  const t = await withTwoTurns();
+
+  editAfter(t, "t1", "second, edited");
+  await settle();
+
+  assert.deepEqual(rewindsAndPrompts(t.calls), [
+    ["prompt", "first"],
+    ["prompt", "second"],
+    ["rewindSession", "before-second"],
+    ["prompt", "second, edited"],
+  ]);
+  assert.deepEqual(
+    t.state().turns.map(turn => turn.id),
+    ["t1"],
+  );
+});
+
+test("editing a request still running rewinds only once its cancelled prompt is over", async () => {
+  const t = await withRunningTurn();
+  t.endPrompt();
+  await settle();
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t2",
+    startedAt: new Date().toISOString(),
+    message: { text: "second" },
+  } as StateAction);
+  await settle();
+  t.replay("draft", rewindCursor("before-second"));
+
+  editAfter(t, "t1", "second, edited");
+  await settle();
+  const beforeCancelled = rewindsAndPrompts(t.calls);
+  t.endPrompt("cancelled");
+  await settle();
+
+  assert.deepEqual(beforeCancelled, [
+    ["prompt", "first"],
+    ["prompt", "second"],
+  ]);
+  assert.deepEqual(rewindsAndPrompts(t.calls), [
+    ["prompt", "first"],
+    ["prompt", "second"],
+    ["rewindSession", "before-second"],
+    ["prompt", "second, edited"],
+  ]);
+});
+
+test("an edit runs on the agent's whole history when the agent refuses the rewind", async () => {
+  const t = await withTwoTurns({ rewindRefusals: ["backgroundWork"] });
+
+  editAfter(t, "t1", "second, edited");
+  await settle();
+
+  assert.deepEqual(rewindsAndPrompts(t.calls).at(-1), [
+    "prompt",
+    "second, edited",
+  ]);
+  assert.ok(t.logged.some(line => line.includes("refused (backgroundWork)")));
+});
+
+test("a rewind the agent refuses while it's still stopping is tried again before the edit runs", async () => {
+  const t = await withTwoTurns({ rewindRefusals: ["busy", "busy"] });
+
+  editAfter(t, "t1", "second, edited");
+  await waitFor(() => t.prompted().length === 3);
+
+  assert.deepEqual(rewindsAndPrompts(t.calls).slice(2), [
+    ["rewindSession", "before-second"],
+    ["rewindSession", "before-second"],
+    ["rewindSession", "before-second"],
+    ["prompt", "second, edited"],
+  ]);
+  assert.ok(!t.logged.some(line => line.includes("[rewind]")));
+});
+
+test("editing the first request has no cursor to rewind to, and runs the edit", async () => {
+  const t = await withTwoTurns();
+
+  editAfter(t, undefined, "first, edited");
+  await settle();
+
+  assert.deepEqual(rewindsAndPrompts(t.calls), [
+    ["prompt", "first"],
+    ["prompt", "second"],
+    ["prompt", "first, edited"],
+  ]);
+});
+
+test("a cursor a steering message gets leaves its turn's own cursor the one to rewind to", async () => {
+  const t = await withTwoTurns();
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTurnStarted,
+    turnId: "t3",
+    startedAt: new Date().toISOString(),
+    message: { text: "third" },
+  } as StateAction);
+  await settle();
+  t.replay("draft", rewindCursor("before-third"));
+  t.replay("draft", rewindCursor("before-steered"));
+  t.endPrompt();
+  await settle();
+
+  t.clientAction(t.chat, {
+    type: ActionType.ChatTruncated,
+    turnId: "t2",
+  } as StateAction);
+  await settle();
+
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "rewindSession").map(c => c.args),
+    [["draft", "before-third"]],
+  );
+});
+
+test("a replayed history's cursors rewind the agent when a replayed request is edited", async () => {
+  const t = setup();
+  t.history.push(
+    {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "next" },
+    },
+    rewindCursor("before-next"),
+    {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "ok" },
+      messageId: "m2",
+    },
+  );
+  t.listChanged({ sessions: [row("s1")] });
+  await t.hooks.materialize(CHAT);
+  const [first] = t.host.server.chatState(CHAT)!.turns;
+
+  t.clientAction(CHAT, {
+    type: ActionType.ChatTruncated,
+    turnId: first.id,
+  } as StateAction);
+  await settle();
+
+  assert.equal(first.message.text, "hello");
+  assert.deepEqual(
+    t.calls.filter(c => c.method === "rewindSession").map(c => c.args),
+    [["s1", "before-next"]],
+  );
 });
 
 test("a turn dropped while waiting for the cancelled prompt never prompts", async () => {
@@ -3313,7 +3518,11 @@ test("a background subagent's answer opens a turn that names it, with its report
       "Find the config",
       [
         { type: "text", text: "Found X" },
-        { type: "subagent", resource: t.subagentChat, title: "Find the config" },
+        {
+          type: "subagent",
+          resource: t.subagentChat,
+          title: "Find the config",
+        },
       ],
     ],
   );
@@ -3382,10 +3591,18 @@ test("a subagent the agent resumes once its call is over runs again in the backg
   const answer = t.state().activeTurn!;
   assert.equal(answer.message.text, "Message from Find the config");
   assert.deepEqual(
-    t.toolCallsOf(answer).map(c =>
-      c.status === ToolCallStatus.Completed ? c.content : c.status,
-    ),
-    [[{ type: "subagent", resource: t.subagentChat, title: "Find the config" }]],
+    t
+      .toolCallsOf(answer)
+      .map(c => (c.status === ToolCallStatus.Completed ? c.content : c.status)),
+    [
+      [
+        {
+          type: "subagent",
+          resource: t.subagentChat,
+          title: "Find the config",
+        },
+      ],
+    ],
   );
 });
 
